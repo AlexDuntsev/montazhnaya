@@ -62,6 +62,7 @@ async function post(action,extras={},message='',success=null){
  }catch(e){toast(e.message||'Не удалось сохранить. Повтори попытку.');return false}finally{pending=false}
 }
 function header(){
+ if(window.teamHeader)teamHeader();
  $('running').textContent=data.active?('В работе · '+data.active):'Сессии';$('workers').classList.toggle('rest',!data.active);
  $('counts').textContent=data.completed+' / '+data.parts.length+' принято';
  $('gauge').innerHTML=ordered().map(x=>'<span class="'+(x.approved?'ok':'')+'"></span>').join('');
@@ -70,13 +71,13 @@ function header(){
  $('clipcount').textContent=data.parts.length;
  $('watch').hidden=!data.final;
 }
-const filters={all:'Все фрагменты',ready:'На проверке',working:'В работе',notes:'С правками',approved:'Утверждено',draft:'Черновики'};
-function inFilter(p,key){return key==='all'||(key==='notes'&&(p.drafts+p.sent>0))||(key==='working'&&['working','queued'].includes(p.state))||key===p.state}
+const filters={all:'Все фрагменты',my:'Мои части',free:'Свободны',ready:'На проверке',working:'В работе',notes:'С правками',approved:'Утверждено',draft:'Черновики'};
+function inFilter(p,key){return key==='all'||(key==='my'&&p.owner?.mine)||(key==='free'&&p.owner&&!p.owner.held&&!p.owner.pending&&!p.approved)||(key==='notes'&&(p.drafts+p.sent>0))||(key==='working'&&['working','queued'].includes(p.state))||key===p.state}
 function showLists(){
  let list=ordered().filter(p=>inFilter(p,filter));
- $('clips').innerHTML=list.map((p,i)=>{let u=lastV(p),tag=team(p.n);let heading=tag&&(!i||team(list[i-1].n)!==tag)?'<div class="teamgroup"><i></i>'+esc(tag)+'</div>':!tag&&i&&team(list[i-1].n)?'<div class="teamline"></div>':'';return heading+'<button class="clip '+(p.n===n?'current':'')+'" data-n="'+p.n+'" title="'+esc(p.title)+'"><span class="thumb">'+(u?'<img alt="" loading="lazy" src="'+route('/media/'+u.id+'/poster')+'"><em>'+tc(u.frames)+'</em>':'')+'</span><span class="text"><b><strong>'+number(p.n)+'</strong>'+esc(p.title)+'</b>'+stateLabel(p)+'</span></button>'}).join('')||'<div class="emptylist">Здесь пока нет фрагментов</div>';
+ $('clips').innerHTML=list.map((p,i)=>{let u=lastV(p),tag=team(p.n);let heading=tag&&(!i||team(list[i-1].n)!==tag)?'<div class="teamgroup"><i></i>'+esc(tag)+'</div>':!tag&&i&&team(list[i-1].n)?'<div class="teamline"></div>':'';return heading+'<button class="clip '+(p.n===n?'current':'')+'" data-n="'+p.n+'" title="'+esc(p.title)+'"><span class="thumb">'+(u?'<img alt="" loading="lazy" src="'+route('/media/'+u.id+'/poster?cover='+(p.cover||'auto'))+'"><em>'+tc(u.frames)+'</em>':'')+'</span><span class="text"><b><strong>'+number(p.n)+'</strong>'+esc(p.title)+'</b>'+stateLabel(p)+labelOwner(p)+'</span></button>'}).join('')||'<div class="emptylist">Здесь пока нет фрагментов</div>';
  document.querySelector('.sidebar-head .count').textContent=list.length;
- $('filters').innerHTML=Object.entries(filters).map(([id,k])=>'<button data-filter="'+id+'" class="'+(id===filter?'sel':'')+'">'+esc(k)+'<span></span>'+data.parts.filter(p=>inFilter(p,id)).length+'</button>').join('');
+ $('filters').innerHTML=Object.entries(filters).filter(([id])=>data.cloud||!['my','free'].includes(id)).map(([id,k])=>'<button data-filter="'+id+'" class="'+(id===filter?'sel':'')+'">'+esc(k)+'<span></span>'+data.parts.filter(p=>inFilter(p,id)).length+'</button>').join('');
  $('filter').classList.toggle('on',filter!=='all');
  if(scrollToCurrent){document.querySelector('.clip.current')?.scrollIntoView({block:'nearest'});scrollToCurrent=false}
 }
@@ -99,6 +100,7 @@ function openPart(id,vid=null,mode='film',at=0){
  showVideo(at);restoreDraft();renderPart();document.querySelector('main').scrollTop=0;document.title=number(n)+' · '+part.title+' — Монтажная';
 }
 function renderPart(){
+ if(window.teamHeader)teamHeader();
  $('eyebrow').textContent=(n===0&&!data.generic?'Начало выпуска':n===17&&!data.generic?'Концовка выпуска':(data.generic?'Фрагмент ':'Презентация ')+number(n)+(team(n)?'  ·  '+team(n):''));
  $('title').textContent=part.title;
  $('version').innerHTML=esc(version.label)+icon('chev');
@@ -106,8 +108,9 @@ function renderPart(){
  $('history').onclick=e=>{let x=e.target.closest('button');if(x)openPart(n,+x.dataset.vid)};
  let ok=!!part.approved,busy=part.busy||part.jobs.length>0;
  $('accept').innerHTML=ok?icon('ok')+'Принято':icon('check')+'Утвердить';$('accept').classList.toggle('ok',ok);
- $('accept').disabled=!latest()||(ok&&busy)||(!ok&&(busy||!version.v||part.sent>0||part.drafts>0));
- $('accept').title=ok?(busy?'Публикую утверждённую версию':'Вернуть на доработку'):part.drafts?'Сначала отправь замечания':busy?'Фрагмент ещё в работе':!version.v?'Сначала подготовим версию':'Утвердить эту версию';
+ $('accept').hidden=isPeer();
+ $('accept').disabled=blockedForReview(part)||!latest()||(ok&&busy)||(!ok&&(busy||!version.v||part.sent>0||part.drafts>0));
+ $('accept').title=blockedForReview(part)?'Сначала дождись передачи от соавтора':ok?(busy?'Публикую утверждённую версию':'Вернуть на доработку'):part.drafts?'Сначала отправь замечания':busy?'Фрагмент ещё в работе':!version.v?'Сначала подготовим версию':'Утвердить эту версию';
  $('oldver').hidden=latest();$('oldver').innerHTML='<button id="latest">Текущая версия · '+esc(lastV(part)?.label)+' '+icon('right')+'</button>';$('latest').onclick=()=>openPart(n);
  let info=part.jobs.find(j=>j.state==='running')?.detail||part.stage||part.error?.detail;
  $('info').innerHTML='<span class="chip">'+icon(ok?'ok':busy?'busy':'stack')+'</span><div><h3>'+(latest()?(ok?'Утверждено · '+esc(version.label):busy?'Сессия '+number(n)+' работает':part.error?'Нужна проверка':version.v?'Что изменилось':'Предварительный монтаж'):'История · '+esc(version.label))+'</h3><p>'+esc(prose((latest()&&info)||version.summary))+'</p></div>';
@@ -162,8 +165,9 @@ function syncModes(){
 function showVideo(at,play=false){
  focusPicture();fitViewport();
  v.pause();loading=true;fullEnd=false;target=clamp(at,0,frames()-1);$('screenmsg').hidden=true;
+ clearTimeout(delayTimer);$('buffer').hidden=true;if(isPeer())delayTimer=setTimeout(()=>{if(loading)$('buffer').hidden=false},550);
  $('screen').classList.toggle('poster',!at);$('seek').max=frames()-1;$('duration').textContent=tc(frames());$('time').textContent=tc(target,true);
- v.poster=raw()?'':route('/media/'+version.id+'/poster');v.src=route('/media/'+version.id+'/'+lane+(raw()&&hasSlides()?'?layout=slides2':''));v.playbackRate=rate;
+ v.poster=raw()?'':route('/media/'+version.id+'/poster?cover='+(part.cover||'auto'));v.src=route('/media/'+version.id+'/'+lane+(raw()&&hasSlides()?'?layout=slides2':''));v.playbackRate=rate;
  v.onloadedmetadata=()=>{
   v.currentTime=(first()+target+.08)/30;loading=false;v.playbackRate=rate;position();
   if(play)v.play().catch(()=>{})
@@ -192,7 +196,7 @@ v.onended=()=>{fullEnd=true;if(!raw()&&version.raw_frames&&version.raw_start>0)s
 v.ontimeupdate=position;v.onseeked=position;
 v.onwaiting=()=>{clearTimeout(delayTimer);delayTimer=setTimeout(()=>$('buffer').hidden=false,500)};
 v.oncanplay=()=>{clearTimeout(delayTimer);$('buffer').hidden=true};
-v.onerror=()=>{if(!v.src)return;$('screenmsg').textContent='Не удалось открыть этот видеофайл. Проверь доступ к проекту.';$('screenmsg').hidden=false};
+v.onerror=()=>{if(!v.src)return;clearTimeout(delayTimer);$('buffer').hidden=true;$('screenmsg').textContent=isPeer()?'Клип не загрузился. Проверь доступ к Диску и нажми здесь, чтобы повторить.':'Не удалось открыть этот видеофайл. Проверь доступ к проекту.';$('screenmsg').hidden=false};
 $('toggle').onclick=toggle;$('screen').onclick=toggle;$('back').onclick=()=>jump(frame()-1);$('next').onclick=()=>jump(frame()+1);
 $('seek').oninput=e=>jump(+e.target.value,true);
 $('rail').onpointermove=e=>{let b=$('rail').getBoundingClientRect(),a=clamp((e.clientX-b.left)/b.width,0,1);$('tip').hidden=false;$('tip').textContent=tc(Math.round((frames()-1)*a),true);$('tip').style.left=clamp(a*100,7,93)+'%'};
@@ -234,7 +238,7 @@ $('save').onclick=async()=>{
  await post('save',{lane,at:a,until:end,text,nonce},'Сохранено в правки · '+tc(a,true),()=>{localStorage.removeItem(k);if(k!==draftKey())return;$('note').value='';$('note').blur();anchor=end=null;rangeOpen=false;$('notes').scrollTop=0;syncForm()});syncForm()
 };
 function drawMarkers(){
- $('marks').innerHTML=part.notes.filter(z=>z.version===version.id&&z.lane===lane&&(!hideDone||z.state!=='done')).map(z=>'<button title="'+esc(tc(z.at,true)+' · '+z.text)+'" data-to="'+z.at+'" class="'+z.state+'" style="left:'+(100*z.at/Math.max(1,frames()-1))+'%"></button>').join('');
+ $('marks').innerHTML=part.notes.filter(z=>!z.whole&&z.version===version.id&&z.lane===lane&&(!hideDone||z.state!=='done')).map(z=>'<button title="'+esc(tc(z.at,true)+' · '+z.text)+'" data-to="'+z.at+'" class="'+z.state+'" style="left:'+(100*z.at/Math.max(1,frames()-1))+'%"></button>').join('');
  $('marks').onclick=e=>{if(e.target.dataset.to)jump(+e.target.dataset.to)}
 }
 function openNote(z){if(z.version!==version.id||z.lane!==lane)openPart(n,z.version,z.lane,z.at);else jump(z.at);setTab(false)}
@@ -244,10 +248,19 @@ function renderNotes(){
  $('doneToggle').textContent=hideDone?'Все замечания':'Скрыть учтённые';
  $('notes').innerHTML=notes.map(z=>{
  let label=part.versions.find(x=>x.id===z.version)?.label||'',done=part.versions.find(x=>x.id===z.resolved)?.label||'';
- return '<article class="note '+z.state+'" data-note="'+z.id+'"><div class="row"><button class="stamp '+z.lane+'" data-action="seek">'+icon('play')+tc(z.at,true)+(z.until?'–'+tc(z.until-1,true):'')+'</button><small>'+esc(label)+'</small><div class="grow"></div>'+(z.state==='draft'?'<button class="icon" data-action="amend" title="Изменить">'+icon('write')+'</button><button class="icon" data-action="discard" title="Убрать">'+icon('close')+'</button>':'')+'</div><p>'+esc(z.text)+'</p><div class="meta"><span class="'+z.state+'">'+(z.state==='draft'?'Сохранено':z.state==='sent'?'Передано':'Учтено · '+esc(done))+'</span> · '+(z.lane==='raw'?'Исходник':'Монтаж')+(z.src!=null?' · '+tc(z.src,true):'')+'</div></article>'}).join('')||
+ return '<article class="note '+z.state+'" data-note="'+z.id+'"><div class="row"><button class="stamp '+z.lane+'" data-action="seek">'+(z.whole?icon('stack')+'Весь фрагмент':icon('play')+tc(z.at,true))+(z.until?'–'+tc(z.until-1,true):'')+'</button><small>'+esc(label)+'</small><div class="grow"></div>'+(z.state==='draft'?'<button class="icon" data-action="amend" title="Изменить">'+icon('write')+'</button><button class="icon" data-action="discard" title="Убрать">'+icon('close')+'</button>':'')+'</div><p>'+esc(z.text)+'</p><div class="meta">'+(z.author?'<b>'+esc(z.author)+'</b> · ':'')+'<span class="'+z.state+'">'+noteLabel(z,done)+'</span> · '+(z.lane==='raw'?'Исходник':'Монтаж')+(z.src!=null?' · '+tc(z.src,true):'')+'</div></article>'}).join('')||
  '<div class="empty">'+icon(part.approved?'ok':'chat')+'<h3>'+(part.approved?'Версия утверждена':count?'Все правки учтены':'Пока без замечаний')+'</h3><p>'+(part.approved?'Эта версия войдёт в выпуск. Предыдущие варианты доступны в истории.':'Нажми <kbd>C</kbd> во время просмотра, чтобы оставить комментарий к кадру.')+'</p></div>';
- const sent=part.sent,open=part.drafts,j=part.jobs.find(x=>x.kind==='edit'&&x.state==='queued');
+ const sent=part.notes.filter(z=>z.state==='sent').length,open=personalCount(part),j=part.jobs.find(x=>x.kind==='edit'&&x.state==='queued');
  let box='';
+ if(isPeer()&&part.approved){
+  $('outbox').innerHTML='<p class="approved-info">'+icon('ok')+'Автор утвердил эту часть</p>';
+  return
+ }
+ if(data.cloud&&!mine(part)&&!part.approved){
+  $('outbox').innerHTML=observerActions(part);
+  $('suggest').onclick=()=>post('suggest',{},'Замечания для команды сохранены');
+  return
+ }
  if(part.error){
   const failed=part.error,canRetry=failed.kind==='edit'?!open&&!sent&&!part.approved:!!part.approved;
   box+='<p class="failed">'+esc(prose(failed.detail))+'</p>'+(canRetry?'<button class="linkbtn" id="retry">Повторить</button>':'')
@@ -256,14 +269,16 @@ function renderNotes(){
   const outcome=part.jobs.some(x=>x.kind==='merge')?'Собираю весь выпуск':part.jobs.some(x=>x.kind==='release')?'Сохраняю чистовой файл':part.jobs.some(x=>x.kind==='publish')?'На Mac готово. Отправляю на Диск':part.uploaded===part.latest&&!data.generic?'Финал сохранён на Mac и Диске':part.error?.kind==='release'?'Утверждено для сборки':'Финал сохранён на Mac';
   box+='<p class="approved-info">'+icon('ok')+outcome+'</p><button class="linkbtn" id="reopen">'+icon('undo')+'Вернуть на доработку</button>'
  }else{
+  if(incoming().some(z=>z.p.n===part.n))box+='<button class="linkbtn" id="receivedHere">Выбрать правки команды</button>';
   if(sent)box+='<p>На правке · '+sent+'. Можно продолжать просмотр.</p>';
   if(j)box+='<button class="linkbtn" id="cancelJob">'+icon('undo')+'Вернуть из очереди</button>';
   if(!latest())box+='<p>Для отправки открой последнюю версию. Таймкоды этой версии сохранятся.</p>';
   box+='<button id="submit" class="send" '+(!open||!latest()?'disabled':'')+'>'+icon('send')+'Отправить на правку'+(open?' · '+open:'')+'</button>';
-  if(open&&latest())box+='<button id="submitApprove" class="linkbtn">'+icon('check')+'Исправить и утвердить</button>';
+  if(open&&latest()&&!isPeer()&&open===part.drafts)box+='<button id="submitApprove" class="linkbtn">'+icon('check')+'Исправить и утвердить</button>';
   else if(!sent)box+='<p>Собери замечания за просмотр и отправь их вместе.</p>';
  }
  $('outbox').innerHTML=box;
+ if($('receivedHere'))$('receivedHere').onclick=teamInbox;
  if($('submit'))$('submit').onclick=()=>send(false);
  if($('submitApprove'))$('submitApprove').onclick=()=>send(true);
  if($('reopen'))$('reopen').onclick=reopen;
@@ -280,13 +295,16 @@ $('doneToggle').onclick=()=>{hideDone=!hideDone;renderNotes();drawMarkers()};
 function renderActivity(){
  let curr=part.jobs.find(j=>j.state==='running');
  $('sessionhead').innerHTML='<div class="row"><h3>Сессия '+number(n)+'</h3><div class="grow"></div>'+stateLabel(part)+'</div><p>'+esc(curr?.detail||part.stage||(part.approved?'Версия закреплена для итоговой сборки.':part.jobs.length?'Ждёт своей очереди.':!version.v?'Можно оставлять правки к черновику.':'Готово к просмотру. Новые правки останутся в этой сессии.'))+'</p>';
+ $('sessionhead').insertAdjacentHTML('beforeend',sessionProvider(part,curr));
+ if($('changeEngine'))$('changeEngine').onclick=providerDialog;
  $('log').innerHTML=part.events.map(e=>'<article class="event '+e.type+'"><small>'+esc(timeStr(e.stamp))+'</small><p>'+esc(prose(e.body))+'</p></article>').join('')
 }
 function setTab(active){activity=active;$('activity').hidden=!active;$('comments').hidden=active;$('commenttab').classList.toggle('selected',!active);$('activitytab').classList.toggle('selected',active)}
 $('activitytab').onclick=()=>setTab(true);$('commenttab').onclick=()=>setTab(false);
 function send(approve){
  if($('note').value.trim()){toast('Сохрани набранный комментарий перед отправкой');return}
- let text='<p><b>'+number(n)+' · '+esc(part.title)+'</b></p><p>Замечаний в этой партии — '+part.drafts+'. Сессия Codex возьмёт их в работу, когда завершит текущий монтаж. Можно сразу смотреть другой фрагмент.</p>';
+ if(!mine(part))return;
+ let text='<p><b>'+number(n)+' · '+esc(part.title)+'</b></p><p>Твоих замечаний — '+personalCount(part)+'. Сессия '+esc(engineName(part))+' возьмёт их в работу, когда завершит текущий монтаж. Можно сразу смотреть другой фрагмент.</p>';
  if(approve)text+='<p>После выполнения этих правок версия будет утверждена без повторного просмотра. Если добавишь новые замечания, согласование останется открытым.</p>';
  confirmAction(approve?'Исправить и утвердить?':'Передать замечания?',text,approve?'Исправить и утвердить':'Отправить',()=>post('submit',{approve},'Замечания переданы в сессию '+number(n),()=>setTab(true)))
 }
@@ -300,8 +318,8 @@ $('accept').onclick=async()=>{
  if(!saved)renderPart()
 };
 function overview(active){
- let list=active?ordered().filter(p=>p.busy||p.jobs.length||p.error):ordered();
- modal(active?'Фоновые сессии':'Готовность выпуска','<div class="msg"><p>'+(active?'Сейчас в работе — '+data.active+'. Правки одного фрагмента выполняются по очереди. Другие фрагменты могут монтироваться параллельно.':'Утверждено '+data.completed+' из '+data.parts.length+'. Пока есть открытые фрагменты, общая сборка недоступна.')+'</p></div><div class="dlglist">'+list.map(p=>'<button class="itemlink" data-n="'+p.n+'"><span>'+number(p.n)+' · '+esc(p.title)+(active?'<small>'+esc(p.jobs.find(j=>j.state==='running')?.detail||p.stage||p.error?.detail||'В очереди')+'</small>':'')+'</span>'+stateLabel(p)+'</button>').join('')+(!list.length?'<div class="emptylist">Все текущие задачи завершены</div>':'')+'</div>');
+ let list=ordered();if(active)list.sort((a,b)=>Number(!!(b.busy||b.jobs.length||b.error))-Number(!!(a.busy||a.jobs.length||a.error)));
+ modal(active?'Фоновые сессии':'Готовность выпуска','<div class="msg"><p>'+(active?'Сейчас в работе — '+data.active+'. Правки одного фрагмента выполняются по очереди. Другие фрагменты могут монтироваться параллельно.':'Утверждено '+data.completed+' из '+data.parts.length+'. Пока есть открытые фрагменты, общая сборка недоступна.')+'</p></div><div class="dlglist">'+list.map(p=>'<button class="itemlink" data-n="'+p.n+'"><span>'+number(p.n)+' · '+esc(p.title)+(active?'<small>'+esc(engineName(p,true))+' · '+esc(p.jobs.find(j=>j.state==='running')?.detail||p.stage||p.error?.detail||(p.jobs.length?'В очереди':'Своя история'))+'</small>':'')+'</span>'+stateLabel(p)+'</button>').join('')+(!list.length?'<div class="emptylist">Все текущие задачи завершены</div>':'')+'</div>');
  document.querySelectorAll('.itemlink').forEach(b=>b.onclick=()=>{openPart(+b.dataset.n);setTab(active)})
 }
 $('workers').onclick=()=>overview(true);$('progress').onclick=()=>overview(false);

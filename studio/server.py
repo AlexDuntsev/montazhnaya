@@ -1,8 +1,10 @@
 """Mac only. No account keys are stored here. Range requests enable normal seeking in WebKit."""
 from reviewdb import *
-import library
+import library,batches,plistlib
 import http.server,urllib.parse,socket,secrets,logging,mimetypes,threading,signal,traceback
 WEB=Path(__file__).parent/'web'
+PLIST=WEB.parent.parent.parent/'Info.plist' if WEB.parent.parent.name=='Resources' else WEB.parent/'Info.plist'
+VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.0'
 PORT=int(os.environ.get('PITCH_PORT','48261'))
 HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
 TOKEN=secrets.token_urlsafe(27)
@@ -56,7 +58,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
    else:
     ctx=self.context()
     result=ctx.act(body)
-    if result.get('job') and ctx.jobs:ctx.jobs.kick()
    self.send_data(result)
   except Conflict as e:self.err(409,str(e))
   except (TypeError,ValueError,KeyError,OverflowError,sqlite3.IntegrityError):self.err(400,'Не удалось распознать комментарий')
@@ -65,9 +66,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   path=urllib.parse.urlsplit(self.path).path
   if not self.local():return self.err(403,'Этот адрес доступен только на этом Mac.')
-  if path=='/health':return self.send_data({'app':'pitch-review','revision':2})
+  if path=='/health':return self.send_data({'app':'pitch-review','revision':3,'version':VERSION})
   if path in ('/','/index.html'):
-   return self.send_data((WEB/'index.html').read_text().replace('__TOKEN__',TOKEN).encode(),'text/html; charset=utf-8')
+   return self.send_data((WEB/'index.html').read_text().replace('__TOKEN__',TOKEN).replace('__APP_VERSION__',VERSION).encode(),'text/html; charset=utf-8')
   if path=='/api/library':
    if self.headers.get('X-Pitch-Request')!=TOKEN:return self.err(403,'Обновите страницу приложения')
    return self.send_data(library.catalog())
@@ -77,11 +78,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
   if path=='/api/state':
    if self.headers.get('X-Pitch-Request')!=TOKEN:return self.err(403,'Обновите страницу')
    snap=ctx.snapshot()
-   if ACTIONS and any(p['jobs']and not p['busy']for p in snap['parts']):ctx.jobs.kick()
+   if ACTIONS and ctx.jobs and any(p['jobs']and not p['busy']for p in snap['parts']):ctx.jobs.kick()
    raw=enc(snap).encode();tag='"'+hashlib.sha256(raw).hexdigest()[:20]+'"'
    if self.headers.get('If-None-Match')==tag:return self.send_data(b'',status=304,extra=[('ETag',tag)])
    return self.send_data(raw,extra=[('ETag',tag)])
-  if path in ('/app.js','/projects.js','/app.css','/icon.svg','/icons.svg','/font.ttf'):
+  if path in ('/app.js','/projects.js','/team.js','/team.css','/app.css','/icon.svg','/icons.svg','/font.ttf'):
    f=(WEB/'font.ttf' if (WEB/'font.ttf').exists()else ROOT/'graphics/episode/fonts/Title.ttf') if path=='/font.ttf'else WEB/path[1:]
    if f.is_file():return self.send_data(f.read_bytes(),mimetypes.guess_type(str(f))[0]or'application/octet-stream')
   if path=='/media/final':
@@ -96,10 +97,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
    with ctx.db.tx()as c:
     v=ctx.db.one(c,'SELECT * FROM versions WHERE id=?',(int(vid),))
     if v:
+     if key=='poster':
+      p=ctx.db.get(c,v['n'])
+      if p['cover'] and p['latest']==v['id']:v['poster']=str(batches.cover_path(ctx.db,p['cover']))
      field={'film':'path','download':'path'}.get(key,key)
      if not v[field] or key=='download'and not v['v']:v=None
    if v:
     f=Path(v[field])
+    if ctx.peer and ctx.team:
+     try:ctx.team.media(v,key)
+     except (Conflict,ctx.db.Conflict,OSError,ValueError) as err:
+      ctx.team.failed(err)
+      return self.err(503,ctx.team.issue)
     if not f.is_file():return self.err(404,'Ролик перемещён')
     return self.stream(f,key,ctx.db.short(v['n'])+' — '+v['label']+'.mp4')
   return self.err(404,'Адрес не найден')

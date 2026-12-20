@@ -1,0 +1,634 @@
+"""Two-Mac review. The host owns the timeline. Collaborators exchange immutable, versioned data."""
+from pathlib import Path
+import base64
+import collections
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+
+import driveio as io
+import providers
+import batches
+import ownership
+from reviewdb import Conflict, require, load, atomic_json, now, enc, sha
+
+FORMAT = 'montazhnaya/1'
+SETTINGS = 'collaboration.json'
+HEAD = re.compile(r'state-(\d{16})-([a-f0-9]{64})\.json')
+POST = re.compile(r'edit-([a-f0-9]{32})-([a-f0-9]{64})\.json')
+HEX = re.compile('[a-f0-9]{64}')
+NAME = re.compile(r'[^\x00-\x1f]{1,48}')
+LOCK = threading.RLock()
+LOG = logging.getLogger('collaboration')
+
+
+def author(name):
+    name = str(name or '').strip()
+    require(NAME.fullmatch(name),'Укажите имя до 48 знаков. Оно появится рядом с правками.')
+    return name
+
+
+def short_text(value, size):
+    require(type(value) is str and 0<len(value)<=size,'Повреждён текст проекта.')
+    return value
+
+
+def valid_int(value, maximum, minimum=0):
+    require(type(value) is int and minimum<=value<=maximum,'Неверный номер кадра или версии.')
+    return value
+
+
+def verify_doc(doc):
+    require(doc.get('format')==FORMAT and re.fullmatch('[a-f0-9]{32}',str(doc.get('id'))),
+            'Папка не содержит проект этой версии Монтажной.')
+    parts = doc['parts']
+    require(isinstance(parts,list) and 1<=len(parts)<=500,'Проверьте список фрагментов.')
+    require(len(doc['order'])==len(parts) and sorted(doc['order'])==list(range(len(parts))) and
+            all(type(n) is int for n in doc['order']),'Проверьте порядок выпуска.')
+    require(type(doc.get('generic')) is bool,'Неверный тип проекта.')
+    short_text(doc['title'],100)
+    for n,p in enumerate(parts):
+        require(p['n']==n,'Нарушена нумерация фрагментов.')
+        short_text(p['title'],125)
+        if p.get('team'):
+            short_text(p['team'],100)
+    return doc
+
+
+def verify_media(v):
+    valid_int(v['v'],999999,1)
+    short_text(v['label'],45)
+    short_text(v['summary'] or ' ',1200)
+    valid_int(v['frames'],2592000,1)
+    valid_int(v['raw_frames'],2592000)
+    for k in ('raw_start','first','source'):
+        if v.get(k) is not None:
+            valid_int(v[k],25920000)
+    require(isinstance(v['spans'],list) and len(v['spans'])<=30000,'Неверная монтажная карта.')
+    for left,right,at,tag in v['spans']:
+        valid_int(left,25920000)
+        valid_int(right,25920000,left+1)
+        if at is not None:
+            valid_int(at,25920000)
+        short_text(tag,60)
+    for key in ('film','raw'):
+        if key=='raw' and not v['raw_frames']:
+            continue
+        media = v[key]
+        valid_int(media['size'],100*1024**3,1)
+        require(HEX.fullmatch(media['sha']) and media['name'].endswith('.mp4'),'Неверный файл проекта.')
+        io.check_key('Видео/'+media['name'])
+    return v
+
+
+def local_file(db, version, position, label, lane, cache):
+    path = Path(version['path' if lane=='film' else 'raw'])
+    require(path.is_file() and not path.is_symlink(),'Не удалось прочитать видео на этом Mac.')
+    stat = path.stat()
+    key = f'{version["id"]}-{lane}'
+    inode = [stat.st_ino,stat.st_size,stat.st_mtime_ns]
+    item = cache.get(key,{})
+    checksum = item.get('hash') if item.get('inode')==inode else None
+    if not checksum:
+        checksum = sha(path)
+        cache[key] = dict(hash=checksum,inode=inode)
+    if lane=='film':
+        require(checksum==version['sha'],'Локальная версия изменилась вне приложения. Синхронизация остановлена.')
+    name=media_name(db,version['n'],position,label,lane,checksum)
+    return dict(name=name,sha=checksum,size=stat.st_size)
+
+
+def media_name(db,n,position,label,lane,checksum):
+    title = re.sub(r'[\x00-\x1f/\\:]+',' ',db.title(n)).strip(' .')[:33]
+    title = title.encode()[:95].decode(errors='ignore')
+    text = 'Монтаж' if lane=='film' else 'С исходником'
+    name = f'{position:02} · {title} · {label} · {text} · {checksum[:16]}.mp4'
+    io.check_key('Видео/'+name)
+    return name
+
+
+def project_info(db, config):
+    names = db.section_names()
+    parts = [dict(n=n,title=db.title(n),team=names.get(n,'')) for n in sorted(db.sequence())]
+    return verify_doc(dict(format=FORMAT,id=config['id'],title=db.PROJECT,parts=parts,
+                           order=db.sequence(),generic=db.GENERIC))
+
+
+def packet(db, config, cache, covers=False):
+    """No sqlite files, absolute paths, account data, provider IDs, CLI text or drafts."""
+    public = project_info(db,config)
+    order = public['order']
+    active = {}
+    files = []
+    public['covers']={}
+    with db.tx() as c:
+        for index,n in enumerate(order):
+            p = db.get(c,n)
+            require(p['latest'],'Сначала дождитесь подготовки всех частей.')
+            if p.get('cover'):
+                token=p['cover']
+                public['parts'][n]['cover']=token
+                if token not in public['covers']:
+                    public['covers'][token]=base64.b64encode(batches.cover_path(db,token).read_bytes()).decode('ascii')
+            v = db.version(c,n,p['latest'])
+            require(v['v']>0 and v['sha'],'Сначала закончите предварительный монтаж.')
+            job = db.one(c,"SELECT state,kind,provider FROM jobs WHERE n=? AND state IN ('running','queued') ORDER BY state DESC,id LIMIT 1",(n,))
+            active[n] = (v, p['approved']==p['latest'],job,p['provider'] or db.default_provider(c))
+        ownership.read_owners(db,c,public)
+        rows = db.select(c,"""SELECT x.n,x.lane,x.at,x.until,x.text,x.nonce,x.state,x.author,x.stamp,x.whole,v.v,v.sha,f.v AS done
+              FROM notes x JOIN versions v ON v.id=x.version LEFT JOIN versions f ON f.id=x.resolved
+              WHERE x.nonce IS NOT NULL AND (x.author IS NOT NULL OR (x.id>? AND x.state IN ('sent','done')))
+              ORDER BY x.id DESC LIMIT 3000""",(config['since'],))
+    for index,n in enumerate(order):
+        v,accepted,job,provider = active[n]
+        pub = public['parts'][n]
+        info = {k:v[k] for k in ('v','label','first','frames','raw_start','raw_frames','source','stamp')}
+        info.update(spans=json.loads(v['spans']or'[]'),summary=(v['summary']or'')[:1000])
+        info['slides']=(db.MEDIA/f"{n:02}"/f"v{v['v']:03}"/'slide.json').is_file()
+        if covers and v['poster']:
+            pic=Path(v['poster'])
+            if pic.is_file() and pic.stat().st_size<=100000:
+                info['cover'] = base64.b64encode(pic.read_bytes()).decode('ascii')
+        for lane in ('film','raw'):
+            if lane=='raw' and not v['raw_frames']:
+                continue
+            descriptor = local_file(db,v,index+int(db.GENERIC),v['label'],lane,cache)
+            files.append((descriptor,Path(v['path' if lane=='film' else 'raw'])))
+            info[lane] = descriptor
+        pub.update(version=verify_media(info),accepted=accepted,job=job,provider=provider)
+    for r in rows:
+        r['author'] = r['author'] or config['name']
+        if r['state']=='removed':
+            r['text']='Замечание снято'
+    public['notes'] = rows
+    return public,files
+
+
+def configure(db, connection, name):
+    with db.tx() as c:
+        require(not db.one(c,"SELECT id FROM jobs WHERE state IN ('queued','running')"),
+                'Завершите текущие задачи перед подключением проекта.')
+        since = c.execute('SELECT COALESCE(MAX(id),0) FROM notes').fetchone()[0]
+    return dict(connection,role='host',id=uuid.uuid4().hex,name=author(name),since=since,
+                device=uuid.uuid4().hex,paused=False)
+
+
+def init_tables(db):
+    with db.tx(True) as c:
+        c.execute('CREATE TABLE IF NOT EXISTS exchange(name TEXT PRIMARY KEY,content TEXT,sent INTEGER DEFAULT 0)')
+        c.execute('CREATE TABLE IF NOT EXISTS objects(vid INTEGER PRIMARY KEY,metadata TEXT NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS received(name TEXT PRIMARY KEY)')
+
+
+def note_fields(row,v):
+    lane = row['lane']
+    require(lane in ('film','raw'),'Неверная дорожка.')
+    limit = v['frames'] if lane=='film' else v['raw_frames']
+    at = valid_int(row['at'],limit-1)
+    end = row.get('until')
+    if end is not None:
+        valid_int(end,limit,at+1)
+    text = short_text(row['text'],6000).strip()
+    require(text,'Замечание пустое.')
+    nonce = row['nonce']
+    require(isinstance(nonce,str) and re.fullmatch('[a-zA-Z0-9-]{8,90}',nonce),'Некорректный ключ правки.')
+    return lane,at,end,text,nonce
+
+
+def receive(db,config,doc,filename):
+    """Import one submitted batch in a single transaction. Never accept jobs, approval or paths."""
+    require(doc['id']==config['id'] and doc['format']==FORMAT and doc['batch']==POST.fullmatch(filename)[1],
+            'Замечания относятся к другому проекту.')
+    n=valid_int(doc['n'],499)
+    who=author(doc['author'])
+    require(type(doc['notes']) is list and 1<=len(doc['notes'])<=500,'Проверьте число замечаний.')
+    with db.tx(True) as c:
+        if c.execute('SELECT 1 FROM received WHERE name=?',(filename,)).fetchone():
+            return False
+        p=db.get(c,n)
+        new=[]
+        current=True
+        for row in doc['notes']:
+            v=db.one(c,'SELECT * FROM versions WHERE n=? AND v=? AND sha=?',
+                     (n,valid_int(row['v'],999999,1),row['sha']))
+            require(v,'Не удалось сопоставить замечание с версией. Нужна проверка на основном Mac.')
+            lane,at,end,text,nonce=note_fields(row,v)
+            current = current and v['id']==p['latest']
+            src=db.source_for(v,lane,at) if db.GENERIC or n else None
+            ins=c.execute("""INSERT OR IGNORE INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,whole)
+                             VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                          (n,v['id'],lane,at,end,src,text,now(),nonce,who,int(row.get('whole')==1)))
+            if ins.rowcount:
+                new.append(ins.lastrowid)
+        c.execute('INSERT INTO received(name) VALUES(?)',(filename,))
+        if not new:
+            return False
+        db.log(c,n,'note',f'{who} · правок {len(new)}. Передано владельцу части.',p['latest'])
+        return False
+
+
+def enqueue(db, config, c, n, ids):
+    placeholders=','.join('?'*len(ids))
+    notes=db.select(c,"""SELECT x.at,x.until,x.lane,x.text,x.nonce,x.whole,v.v,v.sha
+               FROM notes x JOIN versions v ON v.id=x.version
+               WHERE x.n=? AND x.state='draft' AND x.id IN ("""+placeholders+") ORDER BY x.id",[n,*ids])
+    require(notes,'Сначала сохраните замечания.')
+    batch=uuid.uuid4().hex
+    doc=dict(format=FORMAT,id=config['id'],author=config['name'],n=n,batch=batch,notes=notes)
+    data=io.encode(doc)
+    require(len(data)<=io.LIMIT,'Отправьте меньше правок за один раз.')
+    name=f'edit-{batch}-{io.digest(data)}.json'
+    c.execute('INSERT INTO exchange(name,content) VALUES(?,?)',(name,data.decode()))
+    c.executemany("UPDATE notes SET state='sending',author=? WHERE nonce=?",
+                  [(config['name'],row['nonce']) for row in notes])
+    db.log(c,n,'sent','Ждут синхронизации · '+str(len(notes)),db.get(c,n)['latest'])
+
+
+def queue_batch(db, config, body):
+    """Durably queue comments on the peer, including when its Mac is offline."""
+    n=valid_int(body['n'],499)
+    with db.tx(True) as c:
+        p=db.get(c,n)
+        require(p['latest']==body['version'],'Откройте свежую версию. Исходные таймкоды сохранятся.')
+        ids=[r[0] for r in c.execute("SELECT id FROM notes WHERE n=? AND state='draft' ORDER BY id LIMIT 500",(n,))]
+        enqueue(db,config,c,n,ids)
+    return {}
+
+
+def send_pending(db, remote):
+    with db.tx() as c:
+        rows=db.select(c,'SELECT * FROM exchange WHERE sent=0 ORDER BY rowid')
+    for row in rows:
+        doc=json.loads(row['content'])
+        remote.write('Сессии/'+row['name'],doc)
+        with db.tx(True) as c:
+            c.execute('UPDATE exchange SET sent=1 WHERE name=?',(row['name'],))
+            c.executemany("UPDATE notes SET state='delivered' WHERE nonce=? AND state='sending'",
+                          [(r['nonce'],) for r in doc['notes']])
+            db.log(c,doc['n'],'sent','Правки на Диске. Ожидаю основной Mac.')
+
+
+def mirror_version(db,c,pub):
+    """Only materialize metadata here. MP4 bytes arrive lazily when the viewer asks."""
+    v=verify_media(pub['version'])
+    n=pub['n']
+    row=db.one(c,'SELECT * FROM versions WHERE n=? AND v=?',(n,v['v']))
+    if row:
+        require(row['sha']==v['film']['sha'],'Версии с одним номером отличаются. Текущая копия сохранена.')
+        return row['id']
+    base=db.MEDIA/f'{n:03}'/f"v{v['v']:03}"
+    base.mkdir(parents=True,exist_ok=True)
+    file=base/'film.mp4'
+    raw=base/'review.mp4' if v['raw_frames'] else None
+    cover=base/'poster.jpg'
+    if v.get('cover'):
+        jpeg=base64.b64decode(v['cover'],validate=True)
+        require(len(jpeg)<=100000 and jpeg.startswith(b'\xff\xd8'),'Неверная обложка.')
+        cover.write_bytes(jpeg)
+    else:
+        prev=db.one(c,'SELECT poster FROM versions WHERE n=? ORDER BY v DESC LIMIT 1',(n,))
+        if prev and Path(prev['poster']).is_file():
+            cover.write_bytes(Path(prev['poster']).read_bytes())
+    vid=c.execute("""INSERT INTO versions(n,v,label,path,first,frames,raw,raw_start,raw_frames,source,
+                      spans,summary,sha,poster,stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (n,v['v'],v['label'],str(file),v['first'],v['frames'],str(raw) if raw else None,
+                   v['raw_start'],v['raw_frames'],v['source'],enc(v['spans']),v['summary'],v['film']['sha'],
+                   str(cover),valid_int(v['stamp'],10**16))).lastrowid
+    meta={k:v.get(k) for k in ('film','raw','slides')}
+    c.execute('INSERT INTO objects(vid,metadata) VALUES(?,?)',(vid,enc(meta)))
+    db.log(c,n,'version','Получена версия '+v['label'],vid)
+    return vid
+
+
+def apply_state(db,config,doc):
+    verify_doc(doc)
+    require(doc['id']==config['id'] and len(doc['parts'])==len(db.sequence()),
+            'Подключена другая папка. Проект сохранён.')
+    with db.tx(True) as c:
+        ownership.apply_grants(db,c,config,doc)
+        icons=doc.get('covers',{})
+        for key,image in icons.items():
+            require(key==batches.save_cover(db,image),'Неверная обложка в проекте.')
+        for pub in doc['parts']:
+            n=pub['n']
+            cover=pub.get('cover')
+            require(cover is None or cover in icons,'Пропущена обложка.')
+            local_owner=ownership.local(c,n)
+            awaiting=local_owner and db.one(c,"SELECT id FROM requests WHERE kind='art' AND state IN ('new','sent')")
+            if not awaiting:
+                c.execute('UPDATE parts SET cover=? WHERE n=?',(cover,n))
+            p=db.get(c,n)
+            vid=mirror_version(db,c,pub)
+            if p['latest']:
+                if db.version(c,n,p['latest'])['v']>pub['version']['v']:
+                    require(local_owner,'На Диске более старая версия.')
+                    continue
+            approved=vid if pub['accepted'] is True else None
+            if (vid,approved)!=(p['latest'],p['approved']):
+                c.execute("UPDATE parts SET latest=?,approved=?,stage='',touched=? WHERE n=?",
+                          (vid,approved,now(),n))
+        for r in doc['notes']:
+            n=valid_int(r['n'],499)
+            v=db.one(c,'SELECT * FROM versions WHERE n=? AND v=? AND sha=?',(n,r['v'],r['sha']))
+            if not v:
+                continue
+            lane,at,end,text,nonce=note_fields(r,v)
+            state={'removed':'removed','draft':'received','done':'done','sent':'sent'}.get(r['state'])
+            require(state,'Неверный статус правки.')
+            done=db.one(c,'SELECT id FROM versions WHERE n=? AND v=?',(n,r.get('done')))
+            src=db.source_for(v,lane,at) if doc['generic'] or n else None
+            c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(nonce) DO UPDATE SET
+                         state=excluded.state,resolved=excluded.resolved,text=excluded.text
+                         WHERE notes.state NOT IN ('draft','done') AND (notes.state!='sent' OR notes.job IS NULL OR excluded.state='done')
+                         AND notes.version=excluded.version""",
+                      (n,v['id'],lane,at,end,src,text,valid_int(r['stamp'],10**16),nonce,author(r['author']),
+                       state,done['id'] if done else None,int(r.get('whole')==1)))
+    atomic_json(db.DATA/'peer-state.json',doc)
+
+
+def peer_status(db,data):
+    path=db.DATA/'peer-state.json'
+    if not path.is_file():
+        return
+    doc=load(path)
+    data['generic']=doc['generic'] is True
+    data['sections']={p['n']:p['team'] for p in doc['parts'] if p.get('team')}
+    data['order']=doc['order']
+    with db.tx() as c:
+        own={p['n'] for p in doc['parts'] if ownership.local(c,p['n'])}
+        slides={r[0] for r in c.execute('SELECT vid,metadata FROM objects') if json.loads(r[1]).get('slides')}
+    for part in data['parts']:
+        for v in part['versions']:
+            v['slides']=v['id'] in slides or (db.MEDIA/f"{part['n']:02}"/f"v{v['v']:03}"/'slide.json').is_file()
+        packet=doc['parts'][part['n']]
+        if part['n'] not in own and packet.get('provider') in providers.NAMES:
+            part['provider']=packet['provider']
+        job=packet.get('job') or {}
+        if part['n'] not in own and job.get('state') in ('running','queued') and job.get('kind') in ('edit','release','merge','publish'):
+            status=job['state']
+            provider=job.get('provider')
+            part['jobs']=[dict(id=0,state=status,kind=job['kind'],provider=provider if provider in providers.NAMES else 'local',
+                               detail='Монтаж на основном Mac' if status=='running' else 'В очереди на основном Mac')]
+            part['state']='working' if status=='running' else 'queued'
+        part['sent']=sum(x['state'] in ('sent','received','sending','delivered') for x in part['notes'])
+        if part['sent'] and part['state']=='ready':
+            part['state']='notes'
+    data['active']=sum(p['state']=='working' for p in data['parts'])
+
+
+def runner(ctx):
+    return getattr(ctx, 'team', None)
+
+
+class Sync:
+    def __init__(self,ctx,cfg):
+        self.ctx=ctx
+        self.db=db=ctx.db
+        self.cfg=cfg
+        self.peer=cfg['role']=='peer'
+        init_tables(db)
+        ownership.install(db,cfg)
+        self.wake=threading.Event()
+        self.cycle=threading.Lock()
+        self.path=db.DATA/'sync-state.json'
+        self.state=load(self.path) if self.path.is_file() else {}
+        self.cache=self.state.setdefault('cache',{})
+        self.sent=self.state.setdefault('files',{})
+        self.activity=''
+        self.issue=''
+        self.remote=io.Drive(cfg['folder']) if cfg.get('folder') else None
+        self.media_locks=collections.defaultdict(threading.Lock)
+        self.status_lock=threading.RLock()
+        ctx.team=self
+
+    def start(self):
+        if self.ctx.start:
+            t=threading.Thread(target=self.loop,daemon=True,name='sync-'+self.cfg['id'][:8])
+            t.start()
+
+    def loop(self):
+        while self.ctx.team is self:
+            self.wake.clear()
+            if not self.cfg['paused']:
+                try:
+                    self.sync()
+                except Exception as exc:
+                    self.failed(exc)
+            self.wake.wait(24 if not self.issue else 65)
+
+    def failed(self,exc):
+        self.activity=''
+        self.issue=(str(exc) if isinstance(exc,(Conflict,self.db.Conflict))
+                    else 'Не удалось прочитать данные проекта. Копии на Mac сохранены.')
+        if not isinstance(exc,(Conflict,self.db.Conflict)):
+            LOG.warning('Cloud operation failed (%s)',type(exc).__name__)
+
+    def status(self):
+        auth=bool(self.cfg.get('mirror') or io.login_status()['authorized'])
+        return dict(role=self.cfg['role'],name=self.cfg['name'],paused=self.cfg['paused'],
+                    link=io.url_for(self.cfg),ready=bool(self.state.get('ready')),
+                    last=self.state.get('last'),pending=self.activity,error=self.issue,
+                    authorized=auth,
+                    readyParts=self.state.get('readyParts',{}))
+
+    def persist(self):
+        atomic_json(self.path,self.state)
+
+    def sync(self):
+        if not self.cycle.acquire(blocking=False):
+            return
+        try:
+            self.issue=''
+            if self.cfg['paused']:
+                return
+            self.activity='Проверяю обновления'
+            remote=self.remote or io.storage(self.cfg)
+            if self.peer:
+                self.pull(remote)
+            else:
+                self.share(remote)
+            self.state.update(last=now(),ready=True)
+            self.persist()
+        finally:
+            self.activity=''
+            self.cycle.release()
+
+    def share(self,remote):
+        db=self.db
+        first=not self.state.get('ready')
+        if first:
+            remote.prepare()
+        if not first:
+            rows=remote.listing('Сессии')
+            ownership.inbound(self,remote,rows)
+            with db.tx() as c:
+                known={r[0] for r in c.execute('SELECT name FROM received')}
+            for name in sorted(set(rows)-known):
+                match=POST.fullmatch(name)
+                if match is None or rows[name]>io.LIMIT:
+                    continue
+                try:
+                    msg=remote.read('Сессии/'+name,match[2])
+                    kick=receive(db,self.cfg,msg,name)
+                    if kick and self.ctx.jobs:
+                        self.ctx.jobs.kick()
+                except (KeyError,ValueError,TypeError,Conflict,db.Conflict):
+                    self.issue='Есть замечание без подходящей версии. Остальные части продолжают синхронизацию.'
+        doc,files=packet(db,self.cfg,self.cache,covers=first)
+        for i,(meta,path) in enumerate(files):
+            if self.cfg['paused']:
+                raise Conflict('Передача приостановлена.')
+            if self.sent.get(meta['name'])==meta['sha']:
+                continue
+            self.activity=f'Файл {i+1} из {len(files)} · {meta["name"].split(" · ")[1]}'
+            remote.put('Видео/'+meta['name'],path,meta['sha'])
+            self.sent[meta['name']]=meta['sha']
+            self.persist()
+        if first:
+            remote.write(io.ROOT,doc)
+            for p in doc['parts']:
+                p['version'].pop('cover',None)
+        checksum=io.digest(io.encode(doc))
+        if not first and self.state.get('hash')!=checksum:
+            counter=max(self.state.get('counter',0)+1,now())
+            self.activity='Передаю изменения'
+            remote.write(f'Сессии/state-{counter:016}-{checksum}.json',doc)
+            self.state['counter']=counter
+        self.state.update(hash=checksum,readyParts={str(p['n']):p['version']['v'] for p in doc['parts']})
+
+    def pull(self,remote):
+        db=self.db
+        ownership.send(self,remote)
+        send_pending(db,remote)
+        rows=remote.listing('Сессии')
+        last=self.state.get('counter',0)
+        heads=sorted((int(m[1]),m[2],name) for name in rows if (m:=HEAD.fullmatch(name))
+                     and rows[name]<=io.LIMIT and int(m[1])>last)
+        if heads:
+            # One snapshot can cover several renders. Apply intermediate versions for anchored notes.
+            for stamp,checksum,name in heads:
+                msg=remote.read('Сессии/'+name,checksum)
+                apply_state(db,self.cfg,msg)
+                self.state['counter']=stamp
+                self.state['readyParts']={str(p['n']):p['version']['v'] for p in msg['parts']}
+                self.persist()
+        elif last==0 and not self.state.get('readyParts'):
+            self.state['readyParts']={str(p['n']):p['version']['v'] for p in load(db.DATA/'peer-state.json')['parts']}
+
+    def media(self,version,lane):
+        if not self.peer or lane=='poster':
+            return
+        key='raw' if lane=='raw' else 'film'
+        path=Path(version['raw' if key=='raw' else 'path'])
+        with self.media_locks[(version['id'],key)]:
+            if path.exists():
+                return
+            require(not self.cfg['paused'],'Копии на Mac пока нет. Включите синхронизацию.')
+            db=self.db
+            with db.tx() as c:
+                item=db.one(c,'SELECT metadata FROM objects WHERE vid=?',(version['id'],))
+            meta=json.loads(item['metadata'])[key]
+            (self.remote or io.storage(self.cfg)).download('Видео/'+meta['name'],path,meta['sha'],meta['size'])
+            try:
+                want=version['raw_frames']+version['raw_start'] if key=='raw' else version['frames']+version['first']
+                require(db.probe(path)[0]>=want,'Неполная версия видео на Диске.')
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise Conflict('Не удалось проверить полученный клип.')
+            if key=='film' and not Path(version['poster']).is_file():
+                db.poster(path,min(version['frames']-1,36),Path(version['poster']))
+
+    def adjust(self,body):
+        if 'name' in body:
+            self.cfg['name']=author(body['name'])
+        if 'pause' in body:
+            self.cfg['paused']=body['pause'] is True
+        atomic_json(self.db.DATA/SETTINGS,self.cfg)
+        self.wake.set()
+        return self.status()
+
+
+def restore(ctx):
+    cfg=ctx.db.DATA/SETTINGS
+    if cfg.is_file():
+        s=Sync(ctx,load(cfg))
+        s.start()
+
+
+def join(library,connection,name):
+    doc=verify_doc(io.storage(connection).read(io.ROOT))
+    with library.LOCK:
+        for ctx in library.CASES.values():
+            if runner(ctx) and ctx.team.cfg['id']==doc['id']:
+                return {'id':ctx.key,'existing':True}
+        # Only data comes from the remote. All identifiers, storage locations and roles are local.
+        key=uuid.uuid4().hex
+        root=library.HOME/key
+        root.mkdir(mode=0o700)
+        desk=Path(os.environ.get('PITCH_PROJECTS_DIR',Path.home()/'Desktop/Монтажная'))/(
+            (library.safe(doc['title'],48) or 'Проект')+' · '+key[:6])
+        desk.mkdir(mode=0o700,parents=True)
+        parts=[dict(title=p['title']) for p in doc['parts']]
+        cfg=dict(id=key,title=doc['title'],root=str(root),desk=str(desk),brief='',created=now(),
+                 parts=parts,editFirst=False,assets=[],peer=True,teamOrder=doc['order'],teamGeneric=doc['generic'])
+        atomic_json(root/'project.json',cfg)
+        atomic_json(root/'import.json',dict(state='ready',done=len(parts),total=len(parts)))
+        try:
+            ctx=library.Context(key,library.STARTED)
+            peer=dict(connection,id=doc['id'],name=author(name),role='peer',device=uuid.uuid4().hex,paused=False)
+            sync=Sync(ctx,peer)
+            apply_state(ctx.db,peer,doc)
+            atomic_json(ctx.db.DATA/SETTINGS,peer)
+            sync.state.update(ready=True,readyParts={str(p['n']):p['version']['v'] for p in doc['parts']})
+            sync.persist()
+        except BaseException:
+            (root/'project.json').rename(root/'incomplete.json')
+            raise
+        library.CASES[key]=ctx
+        sync.start()
+    return {'id':key}
+
+
+def target(body):
+    if body.get('mirror'):
+        path=Path(body['mirror'])
+        require(path.is_absolute() and path.is_dir() and not path.is_symlink(),'Выберите папку в Finder.')
+        return {'mirror':str(path.resolve())}
+    return {'folder':io.folder_id(body.get('url'))}
+
+
+def action(library,body):
+    a=body['action']
+    if a=='cloudStatus':
+        return io.login_status(refresh=body.get('refresh') is True)
+    if a=='cloudChallenge':
+        return io.take_challenge()
+    if a=='cloudLogin':
+        return io.login()
+    if a=='cloudJoin':
+        try:
+            return join(library,target(body),body.get('name'))
+        except (ValueError,IndexError,KeyError,TypeError):
+            raise Conflict('В этой папке нет читаемого проекта. Выберите папку с файлом Монтажная.json.')
+    ctx=library.get(body.get('key'))
+    if a=='cloudHost':
+        connection=target(body)
+        with LOCK:
+            require(not runner(ctx) and not (ctx.db.BOARD or {}).get('peer'),'Папка уже подключена.')
+            require(ctx.status()['state']=='ready','Сначала дождитесь подготовки видео.')
+            store=io.storage(connection)
+            require(store.empty(),'Выберите пустую папку для этого проекта. Для существующего проекта нажмите «Подключиться».')
+            cfg=configure(ctx.db,connection,body.get('name'))
+            atomic_json(ctx.db.DATA/SETTINGS,cfg)
+            sync=Sync(ctx,cfg)
+            sync.start()
+            return sync.status()
+    require(runner(ctx),'Папка ещё не подключена.')
+    if a=='cloudSync':
+        return ctx.team.adjust(body)
+    raise Conflict('Неверное действие с облачным проектом.')

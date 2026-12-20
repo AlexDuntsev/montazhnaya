@@ -21,7 +21,8 @@ def chosen(c,j):
   v=version(c,n,p['approved'])
   require(v['v']>0 and v['sha'] and not v['first'] and v['frames']>0,'Нужна утверждённая монтажная версия.')
   require(v['path']!=v['raw'] and (v['raw_start']==v['frames'] or GENERIC or n==0 or not v['raw']),'Главы ролика не совпали с монтажным листом.')
-  out.append(dict(id=v['id'],n=n,v=v['v'],label=v['label'],title=p['title'],frames=v['frames'],sha=v['sha'],path=v['path']))
+  out.append(dict(id=v['id'],n=n,v=v['v'],label=v['label'],title=p['title'],frames=v['frames'],sha=v['sha'],path=v['path'],
+                  portable=(MEDIA/f'{n:02}'/f"v{v['v']:03}"/'portable.json').is_file()))
  require(out and any(r['id']==job['version'] and r['n']==job['n'] for r in out),'Согласование изменилось.')
  return out
 
@@ -99,7 +100,7 @@ def assemble(j):
   try:
    overlays={};media=[]
    if not GENERIC:
-    notice(j,'Продолжаю одну музыкальную дорожку через обе команды и сверяю номера презентаций.')
+    notice(j,'Сверяю номера презентаций и свожу звук. В полученных частях сохраняю утверждённую дорожку.')
     # The episode renderer uses the project's own scientific Python; the generic app is self-contained.
     plan=work/'order.json';atomic_json(plan,receipt)
     script=ROOT/'tools/episode/parts_join_score.py';python=ROOT/'.work/env/bin/python'

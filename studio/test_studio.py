@@ -42,8 +42,8 @@ def http_check(ctx,other):
    res=client.getresponse();data=res.read();client.close()
    return res,data
   try:
-   page=get('/')[1];assert b'/projects.js'in page and b'__TOKEN__' not in page
-   for path in ('/projects.js','/app.js','/font.ttf','/icon.svg','/app.css'):assert get(path)[0].status==200
+   page=get('/')[1];assert b'/projects.js'in page and b'__TOKEN__' not in page and b'0.1.0' in page and b'__APP_VERSION__' not in page
+   for path in ('/projects.js','/app.js','/team.js','/team.css','/font.ttf','/icon.svg','/app.css'):assert get(path)[0].status==200
    q='?project='+ctx.key
    res,body=get('/api/state'+q);state=json.loads(body)
    assert res.status==200 and state['key']==ctx.key and state['final']['frames']==72
@@ -175,6 +175,8 @@ def run():
  assert len(library.catalog()['projects'])==2+int(db.HAS_PITCH)
  if '--blank'in sys.argv:assert not db.HAS_PITCH and ''not in library.CASES and not db.ROOT.exists()
  http_check(ctx,other)
+ from test_team import test_team
+ test_team(create(),CASE/'Диск',await_jobs)
  print('OK — parallel edits, approval, final, reopen and isolated projects',flush=True)
 if __name__=='__main__':
  try:run()

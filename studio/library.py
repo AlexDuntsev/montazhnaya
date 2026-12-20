@@ -1,6 +1,7 @@
 """One review database and job dispatcher per local project, served by the same loopback server."""
 import importlib,types,threading,math,logging,concurrent.futures,traceback
 import reviewdb as pitch
+import providers,collaboration,batches,ownership
 from reviewdb import Path,ROOT,DATA,SUPPORT,Conflict,require,enc,load,atomic_json,now,uuid,os,sys,re
 HOME=SUPPORT/'Проекты'
 HOME.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -10,7 +11,7 @@ IMPORTS=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix='
 FORMATS={'.mkv','.avi','.mov','.mp4','.webm','.mts','.m2ts','.mxf','.m4v','.mpeg','.mpg','.ts','.3gp'}
 class Context:
  def __init__(self,key='',start=False):
-  self.key=key;self.start=start;self.jobs=None;self.importing=None
+  self.key=key;self.start=start;self.team=None;self.jobs=None;self.importing=None
   if key:
    require(re.fullmatch('[a-f0-9]{32}',key),'Неверный проект')
    root=HOME/key
@@ -28,9 +29,11 @@ class Context:
    self.db=pitch
    import workers
    self.worker=workers
+  self.peer=bool((self.db.BOARD or {}).get('peer'))
   if self.start:self.jobs=self.worker.Dispatcher()
  def recover(self):
-  if self.jobs:self.jobs.recover()
+  collaboration.restore(self)
+  if self.jobs and (not self.peer or self.team):self.jobs.recover()
   if self.key and self.start and self.status()['state']=='working':self.resume()
  def status(self):
   if not self.key:return {'state':'ready'}
@@ -43,7 +46,12 @@ class Context:
    self.project.progress('working',self.status().get('done',0),'Подготовка видео')
    self.importing=IMPORTS.submit(self.project.prepare,self.jobs)
  def snapshot(self):
-  d=self.db.snapshot();d['import']=self.status();d['key']=self.key
+  d=self.db.snapshot()
+  if self.team:
+   d['cloud']=self.team.status()
+   if self.peer:collaboration.peer_status(self.db,d)
+   ownership.view(self,d)
+  d['import']=self.status();d['key']=self.key
   out=self.db.DATA/'assembled.json'
   if out.exists():
    receipt=load(out)
@@ -51,7 +59,36 @@ class Context:
     d['final']=dict(frames=receipt['frames'],name=Path(receipt['path']).name)
   return d
  def act(self,body):
-  try:return self.db.act(body)
+  try:
+   action=body.get('action')
+   if action=='assignment':
+    require(self.team,'Подключите проект к Диску.')
+    return ownership.change(self,body)
+   if action=='batch':return batches.apply(self,body)
+   if action=='dispatch':return batches.dispatch_received(self,body)
+   if self.peer:
+    require(self.team,'Не удалось подключить общую папку.')
+    require(action in ('save','amend','discard','submit','suggest','cancel','provider','retryEdit') and
+            not body.get('approve'),'Выпуск утверждает автор на основном Mac.')
+   if action=='suggest':
+    require(self.team,'Подключите проект к Диску.')
+    if self.peer:
+     result=collaboration.queue_batch(self.db,self.team.cfg,body)
+    else:
+     with self.db.tx(True) as c:
+      n=body.get('n')
+      p=self.db.get(c,n)
+      require(body['version']==p['latest'] and not p['approved'],'Откройте свежую версию.')
+      require(c.execute("UPDATE notes SET author=? WHERE n=? AND state='draft' AND author IS NULL",
+                        (self.team.cfg['name'],n)).rowcount,'Сначала сохраните замечания.')
+      self.db.log(c,n,'sent','Замечания переданы команде.',p['latest'])
+     result={}
+    self.team.wake.set()
+    return result
+   result=self.db.act(body)
+   if self.team and action not in ('save','amend'):self.team.wake.set()
+   if result.get('job') and self.jobs:self.jobs.kick()
+   return result
   except self.db.Conflict as e:raise Conflict(str(e))from e
 def init(start):
  global STARTED
@@ -119,6 +156,8 @@ def inspect(paths):
  require(items,'Не нашёл читаемых видео в выбранных файлах.')
  return {'items':items,'rejected':bad}
 def create(body):
+ provider=body.get('provider','codex')
+ require(isinstance(provider,str) and provider in providers.NAMES,'Выберите провайдера.')
  title=safe(body.get('title',''),54);brief=str(body.get('brief','')).strip()
  require(title and len(brief)<=4000,'Проверьте название и описание проекта.')
  key=uuid.uuid4().hex;root=HOME/key
@@ -146,7 +185,7 @@ def create(body):
  except FileExistsError:
   out=out.with_name(title+' · '+key[:6]);out.mkdir(mode=0o700)
  root.mkdir(mode=0o700)
- cfg=dict(id=key,title=title,brief=brief,root=str(root),desk=str(out),created=now(),assets=assets,parts=parts,editFirst=body.get('editFirst') is True)
+ cfg=dict(id=key,title=title,brief=brief,provider=provider,root=str(root),desk=str(out),created=now(),assets=assets,parts=parts,editFirst=body.get('editFirst') is True)
  atomic_json(root/'project.json',cfg)
  with LOCK:
   ctx=Context(key,STARTED);CASES[key]=ctx
@@ -154,6 +193,13 @@ def create(body):
  return {'id':key,'count':len(parts)}
 def action(body):
  a=body.get('action')
+ if a in ('cloudStatus','cloudLogin','cloudChallenge','cloudJoin','cloudHost','cloudSync'):
+  return collaboration.action(sys.modules[__name__],body)
+ if a=='providerLogin':
+  key=body.get('provider')
+  require(type(key)is str and key in providers.NAMES and providers.begin_login(key),'Установите выбранный клиент и повторите.')
+  return {'status':'started'}
+ if a=='providers':return {'providers':providers.status()}
  if a=='inspect':return inspect(body.get('paths'))
  if a=='create':return create(body)
  if a=='retry':

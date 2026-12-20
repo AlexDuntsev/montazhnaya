@@ -1,4 +1,4 @@
-"""Run only explicit editing and release requests. Each fragment owns a distinct Codex conversation."""
+"""Run only explicit editing and release requests. Each fragment owns a distinct conversation for each provider."""
 if __package__:from .reviewdb import *
 else:from reviewdb import *
 import threading,traceback,signal,fcntl
@@ -8,55 +8,56 @@ def env():
  for k in ('PYTHONHOME','PYTHONSTARTUP','PITCH_SUPPORT','PITCH_HOME','PITCH_PORT','PITCH_BIN','PITCH_DESKTOP','PITCH_REVIEW_DATA'):e.pop(k,None)
  e.update(PITCH_EDIT_AGENT='1',PATH=str(ROOT/'.work/env/bin')+':'+str(BIN)+':'+str(Path.home()/'.local/bin')+':/opt/homebrew/bin:/usr/local/bin:'+e.get('PATH','/usr/bin:/bin'),PYTHONPATH=str(ROOT/'tools/episode'),PYTHONDONTWRITEBYTECODE='1')
  return e
-def editor():
- for path in [Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'),Path('/Applications/Codex.app/Contents/Resources/codex'),Path.home()/'.local/bin/codex',Path('/opt/homebrew/bin/codex'),Path('/usr/local/bin/codex')]:
-  if path.is_file()and os.access(path,os.X_OK):return str(path)
- raise Conflict('Не нашёл Codex на этом Mac. Проверь установку приложения ChatGPT или Codex.')
 def notice(j,body):
  with tx(True)as c:
   if not c.execute("UPDATE jobs SET detail=? WHERE id=? AND state='running'",(body,j['id'])).rowcount:return
   log(c,j['n'],'work',body,j['version'])
 def execute(j,prompt,cwd=ROOT,resume=True):
  n=j['n'];jobdir=DATA/'jobs'/str(j['id']);jobdir.mkdir(exist_ok=True,parents=True)
- with tx()as c:session=get(c,n)['session']if resume else None
- command=[editor(),'exec','--skip-git-repo-check','--json','-s','workspace-write','-C',str(cwd)]
- if session:command+=['resume',str(uuid.UUID(session)),'-']
- else:command+=['--no-subagents','-']
- result='';done=False;error=None
+ key=j.get('provider','codex') if resume else 'codex'
+ require(key in providers.NAMES,'Неизвестный провайдер монтажа.')
+ name=providers.NAMES[key]
+ with tx()as c:
+  row=one(c,'SELECT sid FROM sessions WHERE n=? AND provider=?',(n,key))if resume else None
+  session=row['sid']if row else None
+ try:command,wire=providers.invocation(key,prompt,cwd,session)
+ except FileNotFoundError:raise Conflict(name+' не установлен. Выберите другой провайдер в настройках сессии.')
+ reply=providers.Reply(key)
+ child=env()
+ child['PATH']=str(Path(command[0]).parent)+':'+child['PATH']
+ for k in list(child):
+  if k.startswith(('RCLONE_','GCLI_','CLAUDECODE')):child.pop(k)
  with (jobdir/'diagnostic.log').open('ab') as err:
-  process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,env=env(),cwd=cwd,start_new_session=True)
-  atomic_json(jobdir/'process.json',{'pid':process.pid,'started':now()})
+  process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,env=child,cwd=cwd,start_new_session=True)
+  atomic_json(jobdir/'process.json',{'pid':process.pid,'started':now(),'provider':key})
   try:
-   process.stdin.write(prompt.encode());process.stdin.close()
+   try:process.stdin.write(wire);process.stdin.close()
+   except BrokenPipeError:pass
    for b in process.stdout:
-    try:e=json.loads(b)
-    except Exception:continue
-    typ=e.get('type','');item=e.get('item',{})
-    if typ=='thread.started' and resume:
-     sid=str(uuid.UUID(e['thread_id']))
-     with tx(True)as c:
-      require(not one(c,'SELECT n FROM parts WHERE session=? AND n!=?',(sid,n)),'Конфликт монтажных сессий')
-      c.execute('UPDATE parts SET session=? WHERE n=?',(sid,n))
-    if typ=='item.completed'and item.get('type')=='agent_message':
-     message=item.get('text','').strip()
-     if item.get('phase')=='commentary'and message:
-      notice(j,message[:650])
-     else:result=message
-    if typ=='turn.completed':done=True
-    if typ in ('turn.failed','error'):error=str(e.get('error',e.get('message','')))[:400]
+    update=reply.feed(b)
+    if update:notice(j,update)
    rc=process.wait()
   except BaseException:
    if process.poll() is None:process.terminate()
    raise
- if not done or rc:
-  (jobdir/'failure.txt').write_text(error or 'exit '+str(rc))
-  raise Conflict('Сессия не завершилась. Правки сохранены. Проверь подключение и вход в Codex, затем повтори отправку.')
- (jobdir/'result.txt').write_text(result);return result
+  finally:process.stdout.close()
+ if not reply.done or reply.failed or rc:
+  (jobdir/'failure.txt').write_text(name+' • exit '+str(rc))
+  raise Conflict(name+' не завершил задачу. Правки сохранены. Проверьте вход и права на монтаж в настройках сессии.')
+ if resume:
+  sid=reply.session
+  require(sid and (not session or session==sid),'Изменился идентификатор сессии. Правки сохранены.')
+  with tx(True)as c:
+   require(not one(c,'SELECT n FROM sessions WHERE provider=? AND sid=? AND n!=?',(key,sid,n)),'Конфликт монтажных сессий')
+   c.execute('INSERT OR IGNORE INTO sessions(n,provider,sid) VALUES(?,?,?)',(n,key,sid))
+   require(one(c,'SELECT sid FROM sessions WHERE n=? AND provider=?',(n,key))['sid']==sid,'Сессия уже сменилась.')
+   if key=='codex':c.execute('UPDATE parts SET session=? WHERE n=?',(sid,n))
+ (jobdir/'result.txt').write_text(reply.text);return reply.text
 def request_notes(c,j):
  out=[]
  for row in select(c,'SELECT * FROM notes WHERE job=? ORDER BY version,at,id',(j['id'],)):
   u=version(c,j['n'],row['version'])
-  out.append(dict(id=row['id'],version=u['label'],source_version=u['v'],lane=row['lane'],time=tc(row['at']),frame=row['at'],end=row['until'],original=tc(row['src'])if row['src']is not None else None,comment=row['text']))
+  out.append(dict(id=row['id'],whole=bool(row['whole']),scope='Весь фрагмент, без привязки к нулевому кадру' if row['whole'] else 'Указанный кадр или отрезок',version=u['label'],source_version=u['v'],lane=row['lane'],time=tc(row['at']),frame=row['at'],end=row['until'],original=tc(row['src'])if row['src']is not None else None,comment=row['text']))
  return out
 def safe_copy(src,dst,prior=None):
  if dst.exists()and sha(dst)!=sha(src):
@@ -65,7 +66,7 @@ def safe_copy(src,dst,prior=None):
 def future_no(n,cur):
  nums=[cur]+[int(f.name.split('_v')[-1])for f in (Z/'episodes').glob(f'{n:02}_v*') if f.name.split('_v')[-1].isdigit()and (f/'assembly.json').exists()]
  return max(nums)+1
-def combine_review(film,raw,output,work,left,right):
+def combine_review(film,raw,output,work,left,right,raw_start=0):
  """Create a two-chapter review copy. Keep the approved film separate."""
  if __package__:from .project import render
  else:from project import render
@@ -76,13 +77,22 @@ def combine_review(film,raw,output,work,left,right):
   graph += [f'[{i}:v:0]fps=30,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,trim=end_frame={frames},setpts=N/(30*TB)[v{i}]',
             f'[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end_sample={frames*1600},asetpts=N/SR/TB[a{i}]']
  graph.append('[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]')
- render(['-i',film,'-threads','2','-i',raw,'-i',meta,'-filter_complex',';'.join(graph),'-map','[v]','-map','[a]'],output,work/'review.log',left+right,2)
+ seek=['-ss',str(raw_start/30)]if raw_start else []
+ render(['-i',film,'-threads','2',*seek,'-i',raw,'-i',meta,'-filter_complex',';'.join(graph),'-map','[v]','-map','[a]'],output,work/'review.log',left+right,2)
 def run_edit(j):
  n=j['n']
+ import ownership,portable
  with tx()as c:
+  ownership.guard(c,n)
   v=version(c,n,j['version']);notes=request_notes(c,j)
  work=DATA/'jobs'/str(j['id']);work.mkdir(exist_ok=True,parents=True)
  atomic_json(work/'замечания.json',notes)
+ if (BOARD or {}).get('peer') or version_path(n,v['v'],'portable.json').is_file() or (
+      GENERIC and any(x['whole'] for x in notes) and portable.simple(v,notes)):
+  if __package__:from . import project as renderer
+  else:import project as renderer
+  try:return portable.revise(sys.modules[__package__+'.reviewdb' if __package__ else 'reviewdb'],sys.modules[__name__],renderer,j,v,notes,work)
+  except portable.Conflict as exc:raise Conflict(str(exc)) from exc
  if GENERIC:
   if __package__:from .project import revise
   else:from project import revise
@@ -187,7 +197,10 @@ def local_release(j):
    if src.is_dir()and not any(src.iterdir()):src.rmdir()
    appfile=dst/(titles()[n]+' — final.mp4')
    if not appfile.exists()or sha(appfile)in prev|{v['sha']}:clone(final,appfile,allow=True)
-   if (d/'assembly.json').exists():
+   plan=version_path(n,v['v'],'portable.json')
+   if plan.is_file():
+    clone(plan,ar/f'03 Монтаж {ver}.json')
+   elif (d/'assembly.json').exists():
     spec=load(d/'assembly.json');editable=ar/f'03 Монтаж {ver}.blend'
     if not editable.exists():editable=ROOT/'edit/Resolve'/titles()[n]/ver/(titles()[n]+' '+ver+'.xml')
     if editable.exists():spec['edit']=str(editable.relative_to(ROOT));atomic_json(d/'assembly.json',spec)
@@ -229,6 +242,13 @@ class Dispatcher:
     rows=select(c,"SELECT j.* FROM jobs j JOIN parts p ON p.n=j.n WHERE j.state='queued' AND NOT p.busy AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.n=j.n AND r.state='running') ORDER BY CASE WHEN j.kind='release' THEN 0 WHEN j.kind='edit' THEN 1 ELSE 2 END,j.id")
     if not rows:return
     j=rows[0];p=get(c,j['n'])
+    if j['kind']=='edit':
+     import ownership
+     if not ownership.local(c,j['n']):
+      c.execute("UPDATE jobs SET state='cancelled' WHERE id=?",(j['id'],))
+      c.execute("UPDATE notes SET job=NULL,state='draft' WHERE job=? AND state='sent'",(j['id'],))
+      log(c,j['n'],'info','Часть у другой монтажной. Правки сохранены.',p['latest'])
+      return
     if j['kind']=='edit'and j['version']!=p['latest']:
      j['version']=p['latest'];c.execute('UPDATE jobs SET version=? WHERE id=?',(j['version'],j['id']))
     c.execute("UPDATE jobs SET state='running',started=?,attempt=attempt+1,detail='Открываю монтажную сессию' WHERE id=?",(now(),j['id']))
@@ -261,5 +281,9 @@ class Dispatcher:
    (directory/'error.log').write_text(traceback.format_exc())
    with tx(True)as c:finish_job(c,j['id'],False,str(e)if isinstance(e,Conflict)else 'Не удалось завершить сборку. Материалы и замечания сохранены.')
   finally:
+   if (BOARD or {}).get('peer'):
+    import library
+    ctx=library.CASES.get(BOARD['id'])
+    if ctx and ctx.team:ctx.team.wake.set()
    with self.lock:self.running.discard(j['id'])
    slots.finished(self)

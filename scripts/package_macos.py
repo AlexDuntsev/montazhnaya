@@ -16,14 +16,15 @@ import imageio_ffmpeg
 ROOT = Path(__file__).resolve().parents[1]
 CODE = ROOT / 'studio'
 BUILD = ROOT / 'build'
-TARGET = BUILD / 'Монтажная.app'
+DOWNLOAD = '--release' in sys.argv
+TARGET = (BUILD / 'release' if DOWNLOAD else BUILD) / 'Монтажная.app'
 PYLIB = f'python{sys.version_info.major}.{sys.version_info.minor}'
 PYTHON = Path(sys.base_prefix)
 BACKEND = (
     'server.py', 'library.py', 'reviewdb.py', 'slots.py', 'workers.py',
-    'project.py', 'assemble.py',
+    'project.py', 'assemble.py', 'providers.py', 'driveio.py', 'collaboration.py', 'batches.py', 'bootstrap.py', 'ownership.py', 'portable.py',
 )
-WEB = ('index.html', 'app.css', 'app.js', 'projects.js', 'icon.svg', 'font.ttf')
+WEB = ('index.html', 'app.css', 'app.js', 'projects.js', 'team.js', 'team.css', 'icon.svg', 'font.ttf')
 
 
 def run(*args, **kwargs):
@@ -36,9 +37,18 @@ def runtime(dest: Path):
     bins.mkdir(parents=True)
     libs.mkdir()
     shutil.copy2(PYTHON / 'bin' / PYLIB, bins / 'python3')
-    shutil.copy2(PYTHON / 'lib' / f'lib{PYLIB}.dylib', libs)
+    # The uv runtime has a standalone interpreter. Fail if a future version links to the build host.
+    links = subprocess.check_output(['/usr/bin/otool', '-L', bins / 'python3'])
+    if b'libpython' in links or str(PYTHON).encode() in links:
+        raise RuntimeError('The selected Python interpreter is not standalone.')
     skip = shutil.ignore_patterns('site-packages', '__pycache__', '*.pyc', '*.a', 'test', 'tests', 'idlelib', 'tkinter', 'turtledemo')
     shutil.copytree(PYTHON / 'lib' / PYLIB, libs / PYLIB, ignore=skip)
+    for conf in (libs / PYLIB).glob('_sysconfigdata_*.py'):
+        text = conf.read_text().replace(str(PYTHON), '__EMBEDDED_PYTHON__')
+        conf.write_text(text + '\nimport sys\nbuild_time_vars = {k: (v.replace("__EMBEDDED_PYTHON__", sys.base_prefix)'
+                        ' if isinstance(v, str) else v) for k,v in build_time_vars.items()}\n')
+    if DOWNLOAD:
+        return
     packages = libs / PYLIB / 'site-packages'
     shutil.copytree(Path(av.__file__).parent, packages / 'av', ignore=skip)
     # Take the platform wheel's own binary, never a user's system override.
@@ -68,7 +78,7 @@ def bundle(app: Path, work: Path):
         shutil.copy2(CODE / name, engine)
     for name in WEB:
         shutil.copy2(CODE / 'web' / name, engine / 'web')
-    target = ['-swift-version', '5', '-target', 'arm64-apple-macosx13.0']
+    target = ['-swift-version', '5', '-target', 'arm64-apple-macosx14.0']
     run('xcrun', 'swiftc', *target, '-O', CODE / 'Mac.swift', '-framework', 'Cocoa',
         '-framework', 'WebKit', '-o', contents / 'MacOS' / 'Montage')
     iconset = work / 'Montage.iconset'
@@ -86,8 +96,14 @@ def test(app: Path, work: Path):
     rt = resources / 'runtime'
     env = {k: v for k, v in os.environ.items() if not k.startswith(('PITCH_', 'PYTHON', 'VIRTUAL_ENV'))}
     env.update(PYTHONHOME=str(rt), PYTHONPATH=str(resources / 'studio'), PITCH_BIN=str(rt / 'bin'))
+    if DOWNLOAD:
+        base=work/'Clean Mac'
+        run(rt/'bin/python3','-s','-B',resources/'studio/bootstrap.py',base,cwd=work,env=env)
+        media=base/'av19.1.0-ff0.8.2'
+        env.update(PYTHONPATH=env['PYTHONPATH']+os.pathsep+str(media/'modules'),PITCH_BIN=str(media/'bin'))
     # Copy just the tests so that all application imports come from the packaged code.
     shutil.copy2(CODE / 'test_studio.py', work)
+    shutil.copy2(CODE / 'test_team.py', work)
     run(rt / 'bin' / 'python3', '-B', '-s', work / 'test_studio.py', '--blank', cwd=work, env=env)
     run('/usr/bin/codesign', '--verify', '--deep', '--strict', app)
 
@@ -95,12 +111,16 @@ def test(app: Path, work: Path):
 def main():
     if platform.system() != 'Darwin' or platform.machine() != 'arm64' or sys.version_info[:2] != (3, 12):
         raise SystemExit('Run scripts/build.sh on an Apple Silicon Mac with managed Python 3.12.')
-    BUILD.mkdir(exist_ok=True)
+    TARGET.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=BUILD, prefix='package-') as name:
         work = Path(name)
         app = work / TARGET.name
         bundle(app, work)
         test(app, work)
+        private_prefix = os.fsencode(Path.home()) + b'/'
+        for f in app.rglob('*'):
+            if f.is_symlink() or (f.is_file() and private_prefix in f.read_bytes()):
+                raise RuntimeError('Unexpected machine-local resource: ' + str(f.relative_to(app)))
         if TARGET.exists():
             if TARGET.is_symlink() or not (TARGET / 'Contents' / 'MacOS' / 'Montage').is_file():
                 raise RuntimeError('Unexpected file in build directory. Move it before building again.')

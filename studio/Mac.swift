@@ -58,6 +58,45 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         if !fm.fileExists(atPath:logfile.path){fm.createFile(atPath:logfile.path,contents:nil)}
         if let log=try? FileHandle(forWritingTo:logfile){log.seekToEndOfFile();p.standardOutput=log;p.standardError=log}
         p.standardInput=FileHandle.nullDevice
+        let media=support.appendingPathComponent("Видеомодули")
+        let current=media.appendingPathComponent("av19.1.0-ff0.8.2")
+        if !fm.isExecutableFile(atPath:runtime.appendingPathComponent("bin/ffmpeg").path){
+            if !fm.fileExists(atPath:current.appendingPathComponent("ready").path){
+                let a=NSAlert()
+                a.messageText="Подготовить видео для просмотра?"
+                a.informativeText="При первом запуске Монтажная загрузит PyAV и FFmpeg с PyPI (43 МБ) и проверит их контрольные суммы. Установка доступна только твоему пользователю. Исходники остаются на Mac."
+                a.addButton(withTitle:"Загрузить компоненты")
+                a.addButton(withTitle:"Выйти")
+                guard a.runModal() == .alertFirstButtonReturn else{NSApp.terminate(self);return}
+                view.loadHTMLString("""
+                <html lang="ru" style="background:#101113;color:#eee;font:16px -apple-system">
+                <body style="display:grid;place-items:center"><main style="text-align:center">
+                <b style="color:#dcfa6b;font-size:26px">Готовлю Монтажную</b>
+                <p>Загружаю и проверяю компоненты видео…</p>
+                <progress style="width:290px;accent-color:#dcfa6b"></progress>
+                <p style="color:#b4b6bd;font-size:14px">Это нужно только при первом запуске.</p>
+                </main></body></html>
+                """,baseURL:nil)
+                p.arguments=["-B","-s",studio.appendingPathComponent("bootstrap.py").path,media.path]
+                p.terminationHandler={ [weak self] task in
+                    DispatchQueue.main.async {
+                        guard let self=self,!self.shuttingDown else{return}
+                        if task.terminationStatus==0 && self.fm.fileExists(atPath:current.appendingPathComponent("ready").path){
+                            self.engine=nil
+                            self.startEngine()
+                        }else{
+                            self.fail("Не удалось загрузить и проверить компоненты видео. Проверьте соединение и откройте приложение снова. Проекты не изменились.")
+                        }
+                    }
+                }
+                do{try p.run();engine=p}catch{fail(error.localizedDescription)}
+                return
+            }
+            env["PYTHONPATH"]=current.appendingPathComponent("modules").path
+            env["PITCH_BIN"]=current.appendingPathComponent("bin").path
+            env["PATH"]=current.appendingPathComponent("bin").path+":"+(env["PATH"] ?? "/usr/bin:/bin")
+            p.environment=env
+        }
         do{try p.run();engine=p;waitForEngine(0)}catch{fail(error.localizedDescription)}
     }
     func waitForEngine(_ attempt:Int){
@@ -65,7 +104,7 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         URLSession.shared.dataTask(with:r){ [weak self] data,_,_ in
             DispatchQueue.main.async {
                 guard let self=self,!self.shuttingDown else{return}
-                if let d=data,let j=try? JSONSerialization.jsonObject(with:d)as? [String:Any],(j["app"] as? String)=="pitch-review",self.engine?.isRunning==true{
+                if let d=data,let j=try? JSONSerialization.jsonObject(with:d)as? [String:Any],(j["app"] as? String)=="pitch-review",(j["revision"] as? Int)==3,self.engine?.isRunning==true{
                     self.connected=true
                     self.view.load(URLRequest(url:self.base))
                 }else if attempt<80 && self.engine?.isRunning==true {
@@ -88,6 +127,28 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         guard let b=try? JSONSerialization.data(withJSONObject:payload),let s=String(data:b,encoding:.utf8)else{return}
         js("window.macEvent && window.macEvent("+s+")")
     }
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard frame.isMainFrame,frame.securityOrigin.host=="127.0.0.1",frame.securityOrigin.port==48261 else{completionHandler(nil);return}
+        let panel=NSOpenPanel()
+        panel.allowedContentTypes=[.jpeg,.png,.heic,.webP]
+        panel.canChooseDirectories=false
+        panel.allowsMultipleSelection=false
+        panel.title="Выбрать обложку"
+        panel.beginSheetModal(for: window){ result in completionHandler(result == .OK ? panel.urls : nil) }
+    }
+    func chooseSyncFolder(){
+        let panel=NSOpenPanel()
+        panel.canChooseDirectories=true
+        panel.canChooseFiles=false
+        panel.allowsMultipleSelection=false
+        panel.canCreateDirectories=true
+        panel.title="Папка проекта на Google Диске"
+        panel.prompt="Выбрать"
+        panel.directoryURL=fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage")
+        panel.beginSheetModal(for:window){ [weak self] result in
+            if result == .OK,let url=panel.url{self?.send(["action":"syncFolder","path":url.path])}
+        }
+    }
     func chooseMedia(){
         let a=NSOpenPanel()
         a.title="Добавить исходники";a.prompt="Добавить";a.message="Выберите видеозаписи или папки со съёмками"
@@ -101,6 +162,19 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         guard message.frameInfo.isMainFrame,message.frameInfo.securityOrigin.host=="127.0.0.1",message.frameInfo.securityOrigin.port==48261,let m=message.body as? [String:Any]else{return}
         switch m["action"] as? String{
         case "choose":chooseMedia()
+        case "syncFolder":chooseSyncFolder()
+        case "googleLogin":
+            guard let text=m["url"] as? String,let address=URL(string:text),
+                  address.scheme=="https",address.host=="accounts.google.com",address.path.hasPrefix("/o/oauth2/"),
+                  address.user==nil,address.password==nil,address.port==nil else{return}
+            NSWorkspace.shared.open(address)
+        case "copyCloud":
+            guard let text=m["url"] as? String,text.range(of:"^https://drive[.]google[.]com/drive/folders/[a-zA-Z0-9_-]{12,128}$",options:.regularExpression) != nil else{return}
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType:.string)
+        case "providerDocs":
+            let docs=["claude":"https://code.claude.com/docs/en/setup","antigravity":"https://antigravity.google/docs/cli/getting-started/","codex":"https://developers.openai.com/codex/cli/"]
+            if let key=m["key"]as? String,let address=docs[key],let url=URL(string:address){NSWorkspace.shared.open(url)}
         case "folder":showFolder()
         case "sources":reveal(subdir:"Проверка исходников")
         case "result":reveal(subdir:"Выпуск")
@@ -152,6 +226,8 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
     @objc func showFolder(){reveal()}
     @objc func projects(){window.makeKeyAndOrderFront(nil);js("document.getElementById('projects').click()")}
     @objc func newProject(){window.makeKeyAndOrderFront(nil);js("if(window.newProject)window.newProject()")}
+    @objc func cloudProject(){js("document.getElementById('cloud').click()")}
+    @objc func batchEdit(){js("if(window.massEdit)window.massEdit()")}
     @objc func hotkeys(){js("document.getElementById('keys').click()")}
     @objc func addNote(){js("if(typeof comment=='function')comment()")}
     @objc func play(){js("if(typeof toggle=='function')toggle()")}
@@ -166,6 +242,8 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         add(app,"Завершить «Монтажную»",#selector(NSApplication.terminate(_:)),"q")
         let file=menu("Проект")
         add(file,"Новый проект…",#selector(newProject),"n",true);add(file,"Открыть проект…",#selector(projects),"o",true);add(file,"Показать в Finder",#selector(showFolder),"",true)
+        add(file,"Совместная работа…",#selector(cloudProject),"g",true)
+        add(file,"Массовые правки…",#selector(batchEdit),"b",true)
         file.addItem(.separator());add(file,"Закрыть окно",#selector(NSWindow.performClose(_:)),"w")
         let edit=menu("Правка")
         for (title,name,key) in [("Отменить","undo:","z"),("Повторить","redo:","Z"),("Вырезать","cut:","x"),("Копировать","copy:","c"),("Вставить","paste:","v"),("Выделить всё","selectAll:","a")]{add(edit,title,NSSelectorFromString(name),key)}

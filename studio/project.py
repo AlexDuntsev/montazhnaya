@@ -117,15 +117,19 @@ def timeline(plan,p):
  if cur<p['stop']:ranges.append([cur,p['stop'],None,'out'])
  return dict(a=0,b=p['stop']-start,src=start,spans=sorted(ranges,key=lambda s:s[0]))
 
-def makevideo(plan,src,work,out):
+def makevideo(plan,src,work,out,extra=None,offset=0):
  # All values in this graph are validated numbers. The text is read from private UTF-8 files.
  import textwrap
  work.mkdir(parents=True,exist_ok=True)
  segments=[];params=[];g=[];nframes=0
  for i,s in enumerate(plan['shots']):
   n=s['b']-s['a'];nframes+=n
-  params+=['-threads','1','-ss',str(s['a']/30),'-t',str(n/30+.08),'-i',str(src)]
+  rawshot=s.get('lane')=='raw'
+  video=extra if rawshot else src
+  require(video,'Нет соответствующего исходника.')
+  params+=['-threads','1','-ss',str((s['a']+(offset if rawshot else 0))/30),'-t',str(n/30+.08),'-i',str(video)]
   img=f"[{i}:v:0]fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.15,trim=end_frame={n},setpts=N/(30*TB)"
+  if rawshot:img+=',scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p'
   if 'zoom'in s:
    w=2*round(960/s['zoom']);h=2*round(540/s['zoom'])
    l=max(0,min(1920-w,round(1920*s.get('cx',.5))-w//2));u=max(0,min(1080-h,round(1080*s.get('cy',.5))-h//2))
@@ -143,7 +147,9 @@ def makevideo(plan,src,work,out):
   clone(font,work/'label.ttf')
   for i,q in enumerate(plan['captions']):
    (work/f'line{i}.txt').write_text('\n'.join(textwrap.wrap(q['text'],38)),encoding='utf-8')
-   text+=f"drawtext=fontfile=label.ttf:textfile=line{i}.txt:expansion=none:fontsize=62:line_spacing=6:fontcolor=white:borderw=5:bordercolor=black:x=(w-text_w)/2:y=h-text_h-75:enable='between(n,{q['a']},{q['b']-1})',"
+   pos=q.get('placement','bottom')
+   x,y,size={'top':('(w-text_w)/2','70',54),'bottom':('(w-text_w)/2','h-text_h-75',58),'corner':('w-text_w-70','62',42)}[pos]
+   text+=f"drawtext=fontfile=label.ttf:textfile=line{i}.txt:expansion=none:fontsize={size}:line_spacing=6:fontcolor=white:borderw=5:bordercolor=black:x={x}:y={y}:enable='between(n,{q['a']},{q['b']-1})',"
  g+=['[cut]'+text+'format=yuv420p[out]','[audio]alimiter=limit=0.92:level=0:latency=1[outa]']
  (work/'timeline.ffscript').write_text(';\n'.join(g))
  render([*params,'-/filter_complex','timeline.ffscript','-map','[out]','-map','[outa]'],out,work/'render.log',nframes)

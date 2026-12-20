@@ -3,36 +3,42 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#111214"><meta name="local-token" content="__TOKEN__">
 <title>Монтажная</title>
-<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script><script defer src="/projects.js"></script>
+<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script><link rel="stylesheet" href="/team.css"><script defer src="/team.js"></script><script defer src="/projects.js"></script>
 </head><body>
 <header>
  <div class="brand"><img alt="" src="/icon.svg" width="33" height="33"><strong>Монтажная</strong></div>
  <button class="project" id="projects"><i data-i="film"></i><span id="projectname">Все проекты</span><i data-i="chev"></i></button>
  <div class="grow"></div>
+ <button id="cloud" class="teamtool" title="Совместная работа · ⌘G" aria-label="Совместная работа"><svg viewBox="0 0 24 24"><path d="M7 18h11a4.5 4.5 0 0 0 .4-9A6.7 6.7 0 0 0 5.2 10 4.2 4.2 0 0 0 7 18Z"/></svg><span>Диск</span><i></i></button>
+ <button id="provider" class="teamtool" hidden aria-label="Провайдер монтажа"><span>Codex</span><i data-i="chev"></i></button>
  <button id="watch" class="primary" hidden><i data-i="play"></i>Выпуск</button>
  <button id="workers" title="Фоновые сессии"><span class="live"></span><span id="running"></span><i data-i="chev"></i></button>
  <button class="plain" id="progress" title="Готовность выпуска"><span id="counts"></span><span id="gauge"></span></button>
  <button id="keys" class="icon" title="Горячие клавиши (?)" aria-label="Горячие клавиши"><i data-i="keys"></i></button>
+ <span id="appVersion" title="Версия приложения">__APP_VERSION__</span>
 </header>
 <section id="preparing" hidden aria-live="polite">
  <div class="importpanel">
   <span id="impState"></span><h1 id="impTitle"></h1>
   <div id="impMeter"><div></div></div>
   <p id="impMsg"></p>
-  <div class="row"><button id="browseWork" class="secondary">Все проекты</button><button id="retryImport" class="primary" hidden>Продолжить</button></div>
+  <div class="row"><button id="joinQuick" class="secondary">Открыть с Диска</button><button id="browseWork" class="secondary">Все проекты</button><button id="retryImport" class="primary" hidden>Продолжить</button></div>
  </div>
 </section>
 <div id="workspace">
  <aside class="nav" id="nav">
   <div class="sidebar-head"><h2>Фрагменты</h2><span class="count" id="clipcount"></span><span class="grow"></span>
   <div class="filter"><button class="icon" id="filter" title="Отобрать фрагменты" aria-label="Фильтр"><i data-i="filter"></i></button><div id="filters" class="popup" hidden></div></div></div>
-  <div id="clips"></div>
+  <button class="bulkButton" id="chooseParts" hidden><i data-i="film"></i><span>Взять части в работу</span></button>
+  <button class="bulkButton" id="inbox" hidden><i data-i="chat"></i> От команды <span></span></button>
+  <button class="bulkButton" id="bulk" title="Массовые правки · ⌘B"><i data-i="stack"></i> Массовые правки</button><div id="clips"></div>
  </aside>
  <main>
   <div class="heading">
    <button id="menu" class="icon" aria-label="Фрагменты"><i data-i="menu"></i></button>
    <div class="titles"><span id="eyebrow"></span><h1 id="title"></h1></div>
    <div class="grow"></div>
+   <button id="partOwner" class="secondary" hidden>Взять в работу</button>
    <div class="versions"><button id="version"></button><div id="history" class="popup" hidden></div></div>
    <button id="accept" class="primary"></button>
   </div>

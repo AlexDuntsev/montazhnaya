@@ -77,8 +77,8 @@ let draftProject=null,importing=false;
 async function projects(){
  if(importing)return;
  v.pause();saveDraft();rememberFrame();
- panel('Видеопроекты','<div class="dlglist" id="library"><div class="emptylist">Открываю проекты…</div></div><div class="libfoot"><button id="finder" title="Открыть папку проекта" class="secondary">'+icon('folder')+' В Finder</button><div class="grow"></div><button id="make" class="primary">'+icon('plus')+' '+(draftProject?.items?.length?'Продолжить создание':'Новый проект')+'</button></div>');
- $('make').onclick=window.newProject;$('finder').onclick=showFolder;$('finder').hidden=!native||!data;
+ panel('Видеопроекты','<div class="dlglist" id="library"><div class="emptylist">Открываю проекты…</div></div><div class="libfoot"><button id="finder" title="Открыть папку проекта" class="secondary">'+icon('folder')+' В Finder</button><div class="grow"></div><button id="joinCloud" class="secondary">С Диска</button><button id="make" class="primary">'+icon('plus')+' '+(draftProject?.items?.length?'Продолжить создание':'Новый проект')+'</button></div>');
+ $('joinCloud').onclick=()=>openCloud('join');$('make').onclick=window.newProject;$('finder').onclick=showFolder;$('finder').hidden=!native||!data;
  const host=$('library');
  try{
   const catalog=await library();
@@ -130,16 +130,18 @@ function renderMedia(){
 window.newProject=()=>{
  if(importing)return;
  saveDraft();rememberFrame();v.pause();
- draftProject??={title:'',brief:'',items:[],editFirst:false};
+ draftProject??={title:'',brief:'',items:[],editFirst:false,provider:data?.provider||'codex'};
  panel('Новый проект', '<div class="newbody"><div class="newfields"><label>Название<input id="filmName" maxlength="54" placeholder="Например, «Пилот»"></label><label>Задача для монтажа <span>· по желанию</span><textarea rows="2" maxlength="4000" id="filmBrief" placeholder="Что оставить, какие моменты выделить, какой нужен темп"></textarea></label></div>'+
  '<div class="newmedia row"><b id="mediaCount"></b><div class="grow"></div><button id="addMedia" class="secondary">'+icon('plus')+' Видео или папка</button></div>'+
  '<div id="emptyMedia">'+icon('film')+'<b>Добавь записи с этого Mac</b><p>Каждое видео станет отдельным фрагментом. Длинное можно разделить по таймкодам.</p></div><div id="mediaList"></div>'+
  '<p class="formhint">Порядок в списке задаёт порядок в выпуске. Разрезы вводи через запятую в формате ММ:СС. Чтобы оставить видео целиком, пропусти поле.</p>'+
- '<label class="optin"><input type="checkbox" id="editFirst"><span><b>Сразу начать монтаж в Codex</b><small>Для каждого фрагмента откроется своя фоновая сессия. Без галочки сначала можно посмотреть записи и отметить правки.</small></span></label>'+
+ '<label class="engineSelect">Провайдер монтажа <select id="newProvider"><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="antigravity">Antigravity</option></select></label>'+
+ '<label class="optin"><input type="checkbox" id="editFirst"><span><b>Сразу начать монтаж</b><small>Для каждого фрагмента откроется своя фоновая сессия. Без галочки сначала можно посмотреть записи и отметить правки.</small></span></label>'+
  '<p hidden id="projectError" role="status"></p><div class="row newactions"><button id="backLib" class="plain">'+icon('left')+' Проекты</button><div class="grow"></div><button id="startProject" class="primary" disabled>Создать проект</button></div></div>','wide');
  $('filmName').value=draftProject.title;$('filmBrief').value=draftProject.brief;$('editFirst').checked=draftProject.editFirst;
  $('filmName').oninput=e=>{draftProject.title=e.target.value;updateAction()};
  $('filmBrief').oninput=e=>draftProject.brief=e.target.value;
+ $('newProvider').value=draftProject.provider;$('newProvider').onchange=e=>draftProject.provider=e.target.value;
  $('editFirst').onchange=e=>draftProject.editFirst=e.target.checked;
  $('mediaList').oninput=e=>{let it=draftProject.items[+e.target.closest('[data-pos]').dataset.pos];it[e.target.dataset.k]=e.target.value;updateAction()};
  $('mediaList').onclick=e=>{
@@ -158,13 +160,14 @@ window.newProject=()=>{
   const items=draftProject.items.map(x=>({token:x.token,title:x.title,cuts:splitPoints(x)}));
   importing=true;updateAction();importMessage('Создаю проект…');$('close').disabled=true;$('backLib').disabled=true;
   try{
-   const next=await library({action:'create',title:draftProject.title,brief:draftProject.brief,items,editFirst:draftProject.editFirst});
+   const next=await library({action:'create',title:draftProject.title,brief:draftProject.brief,items,provider:draftProject.provider,editFirst:draftProject.editFirst});
    draftProject=null;switchProject(next.id)
   }catch(e){importing=false;importMessage(e.message,true);updateAction();$('close').disabled=false;$('backLib').disabled=false}
  };
  renderMedia();$('filmName').focus()
 };
 window.macEvent=async payload=>{
+ if(payload.action==='syncFolder'){syncFolderSelected(payload.path);return}
  if(payload.action==='error'){toast(payload.message);return}
  if(payload.action!=='files'||!payload.paths?.length||importing)return;
  if(!$('mediaList')||!$('dialog').open)window.newProject();

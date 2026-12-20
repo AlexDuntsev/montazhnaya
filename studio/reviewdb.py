@@ -1,5 +1,6 @@
 """Локальная монтажная. Все события атомарны, версии и разметка закреплены за конкретным медиа."""
 from pathlib import Path
+import providers
 import contextlib,sqlite3,json,os,uuid,time,re,hashlib,subprocess,shutil,tempfile,sys
 INSTALL=Path(os.environ.get('PITCH_HOME',Path(__file__).resolve().parents[2])).resolve()
 BOARD=getattr(sys.modules.get(__package__),'config',None)
@@ -35,13 +36,24 @@ def clone(source,dest,allow=False):
 def now():return time.time_ns()//1000000
 def tc(f):return f'{f//1800:02}:{f//30%60:02}:{f%30:02}'
 def sequence():
- if GENERIC:return list(range(len(BOARD['parts'])))
+ if GENERIC:
+  parts=list(range(len(BOARD['parts'])))
+  order=BOARD.get('teamOrder',parts)
+  if sorted(order)!=parts:raise ValueError('Некорректный порядок частей проекта')
+  return list(order)
  parts=list(range(18))
  path=ROOT/'edit/episode/order.json'
  items=load(path)['sequence']if path.is_file()else[0,*range(9,17),*range(1,9),17]
  if sorted(items)!=parts or items[0]!=0 or items[-1]!=17:raise ValueError('Некорректный порядок выпуска')
  return items
-def titles():return [f"{i+1:02} — "+p['title'] for i,p in enumerate(BOARD['parts'])] if GENERIC else load(Z/'partnames.json')
+def titles():
+ if not GENERIC:return load(Z/'partnames.json')
+ offset=int(BOARD.get('teamGeneric',True))
+ numbers={n:i+offset for i,n in enumerate(sequence())}
+ def safe(name):
+  title=re.sub(r'[\x00-\x1f/\\:]+',' ',name).strip(' .') or 'Фрагмент'
+  return title.encode()[:190].decode(errors='ignore')
+ return [f"{numbers[n]:02} — "+safe(p['title']) for n,p in enumerate(BOARD['parts'])]
 def short(n):return titles()[n].replace(' Преза —',' —')
 def title(n):return BOARD['parts'][n]['title'] if GENERIC else short(n).split(' — ')[-1] if n not in (0,17)else short(n)[3:]
 class Conflict(Exception):pass
@@ -83,12 +95,27 @@ def init():
    lane TEXT NOT NULL,at INTEGER NOT NULL,until INTEGER,src INTEGER,text TEXT NOT NULL,stamp INTEGER NOT NULL,
    state TEXT DEFAULT 'draft',job INTEGER REFERENCES jobs(id),resolved INTEGER,nonce TEXT UNIQUE);
   CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,n INTEGER REFERENCES parts(n),type TEXT,body TEXT,stamp INTEGER,version INTEGER);
+  CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS sessions(
+   n INTEGER NOT NULL REFERENCES parts(n),provider TEXT NOT NULL,sid TEXT NOT NULL,
+   PRIMARY KEY(n,provider),UNIQUE(provider,sid));
   CREATE INDEX IF NOT EXISTS ix_notes ON notes(n,version);
   CREATE INDEX IF NOT EXISTS ix_jobs ON jobs(state,n);
   CREATE INDEX IF NOT EXISTS ix_log ON events(n,id);
   CREATE UNIQUE INDEX IF NOT EXISTS ix_running ON jobs(n) WHERE state='running';
   """)
  with tx(True)as c:
+  def migrate(table,field,kind):
+   if field not in {x[1] for x in c.execute('PRAGMA table_info('+table+')')}:
+    c.execute('ALTER TABLE '+table+' ADD COLUMN '+field+' '+kind)
+  migrate('jobs','provider',"TEXT NOT NULL DEFAULT 'codex'")
+  migrate('parts','provider','TEXT')
+  migrate('notes','author','TEXT')
+  migrate('notes','whole','INTEGER NOT NULL DEFAULT 0')
+  migrate('parts','cover','TEXT')
+  c.execute("INSERT OR IGNORE INTO preferences VALUES('provider',?)",((BOARD or {}).get('provider','codex'),))
+  c.execute("INSERT OR IGNORE INTO sessions(n,provider,sid) SELECT n,'codex',session FROM parts WHERE session IS NOT NULL AND session!=''")
   for i in sequence():c.execute('INSERT OR IGNORE INTO parts(n,title,touched) VALUES(?,?,?)',(i,title(i),now()))
 def log(c,n,kind,body,vid=None):
  c.execute('INSERT INTO events(n,type,body,stamp,version) VALUES(?,?,?,?,?)',(n,kind,body,now(),vid))
@@ -112,16 +139,25 @@ def source_for(v,lane,at):
  return None
 def probe(path):
  import av
- with av.open(str(path))as f:
+ with av.open(str(path),options={'protocol_whitelist':'file'})as f:
   s=f.streams.video[0];a=f.streams.audio[0]
   require(s.frames>0 and s.average_rate==30,'Нужен ролик с частотой 30 кадров/с')
   require(abs(float(a.duration*a.time_base)-s.frames/30)<.065,'Длины звука и видео расходятся')
   return s.frames,s.cctx.width,s.cctx.height
 def poster(path,at,dest):
- r=subprocess.run([BIN/'ffmpeg','-nostdin','-v','error','-y','-threads','2','-ss',str(at/30),'-i',path,'-frames:v','1','-vf','scale=416:234:force_original_aspect_ratio=decrease,pad=416:234:(ow-iw)/2:(oh-ih)/2','-q:v','3',dest])
+ r=subprocess.run([BIN/'ffmpeg','-nostdin','-v','error','-y','-threads','2','-ss',str(at/30),'-protocol_whitelist','file','-i',path,'-frames:v','1','-vf','scale=416:234:force_original_aspect_ratio=decrease,pad=416:234:(ow-iw)/2:(oh-ih)/2','-q:v','3',dest])
  require(r.returncode==0 and dest.exists(),'Не удалось прочитать кадр')
-def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='',first=0,frames=None,move_latest=True,thumb=36,job=None):
- base=MEDIA/f'{n:02}'/f'v{v:03}';base.mkdir(parents=True,exist_ok=True)
+def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='',first=0,frames=None,move_latest=True,thumb=36,job=None,transfer=None,portable_plan=None):
+ import ownership
+ base=MEDIA/f'{n:02}'/f'v{v:03}'
+ if transfer is not None:
+  with tx() as c:
+   require(not one(c,'SELECT id FROM versions WHERE n=? AND v=?',(n,v)),'Эта версия уже зарегистрирована.')
+  # An interrupted transfer may resume with the exact same bytes. Never replace local files.
+  for src,dst in [(file,base/'film.mp4'),(raw,base/'review.mp4')]:
+   if dst.exists() or dst.is_symlink():
+    require(src and dst.is_file() and not dst.is_symlink() and sha(dst)==sha(src),'Номер версии уже занят локальным файлом.')
+ base.mkdir(parents=True,exist_ok=True)
  file=Path(file);source=None;spans=[];rs=rf=0
  length,w,h=probe(file)
  if frames is None:frames=length-first
@@ -137,9 +173,13 @@ def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='
    require(rf==chapter['b'],'Карта и видео разных версий')
    rf-=rs
   clone(raw,base/'review.mp4');raw=base/'review.mp4'
-  if chapter and not GENERIC:
+  if chapter and portable_plan is not None:
+   if chapter.get('slides'):atomic_json(base/'slide.json',{'layout':'slide02'})
+  elif chapter and not GENERIC:
    plat=part_paths(n,v)[0]/'plate.json'
    if plat.is_file() and load(plat).get('layout')=='slide02':atomic_json(base/'slide.json',load(plat))
+ if portable_plan is not None:
+  atomic_json(base/'portable.json',dict(plan=portable_plan,source=source))
  img=base/'poster.jpg';poster(file,first+min(thumb,frames-1),img)
  with tx(True) as c:
   p=get(c,n)
@@ -150,30 +190,55 @@ def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='
   vid=c.execute('INSERT INTO versions(n,v,label,path,first,frames,raw,raw_start,raw_frames,source,spans,summary,sha,poster,stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(n,v,label,str(file),first,frames,str(raw)if raw else None,rs,rf,source,enc(spans),summary,digest,str(img),now())).lastrowid
   if move_latest:
    if job:
+    ownership.guard(c,n)
     j=one(c,'SELECT * FROM jobs WHERE id=? AND n=? AND state="running"',(job,n))
     require(j and j['version']==p['latest'],'Базовая версия изменилась. Результат сохранён отдельно.')
    require(not p['approved'] or approved,'Сначала верните фрагмент на доработку')
    require(not p['latest'] or version(c,n,p['latest'])['v']<v,'Номер новой версии должен быть больше прежнего')
+   if transfer is not None:
+    ownership.record_cut(sys.modules[__name__],c,transfer,vid,p['latest'])
+   elif portable_plan is not None and job:
+    ownership.queue_cut(c,job,vid,p['latest'],portable_plan,(chapter or {}).get('slides',False))
    c.execute("UPDATE parts SET latest=?,approved=?,busy=0,stage='',drive=?,uploaded=? WHERE n=?",(vid,vid if approved else None,drive,vid if drive else None,n))
    if job:
     c.execute("UPDATE notes SET state='done',resolved=? WHERE job=?",(vid,job))
     c.execute("UPDATE jobs SET output=? WHERE id=?",(vid,job))
    log(c,n,'approved' if approved else ('version' if v else 'draft'),summary,vid)
   return vid
+def default_provider(c):
+ return c.execute("SELECT value FROM preferences WHERE key='provider'").fetchone()[0]
+def choose_provider(body):
+ key=body.get('provider');n=body.get('n')
+ require(isinstance(key,str)and(key in providers.NAMES or key=='' and type(n)==int),'Выберите провайдера.')
+ with tx(True)as c:
+  if n is None:
+   c.execute("UPDATE preferences SET value=? WHERE key='provider'",(key,))
+   if body.get('reset') is True:c.execute('UPDATE parts SET provider=NULL')
+  else:
+   require(type(n)==int,'Неверный номер фрагмента')
+   get(c,n);c.execute('UPDATE parts SET provider=? WHERE n=?',(key or None,n))
+ return {}
 def export_job(c,n,vid,kind='edit',approve=False):
- return c.execute("INSERT INTO jobs(n,version,state,kind,approve,detail,stamp) VALUES(?,?,'queued',?,?,?,?)",(n,vid,kind,int(approve),'Ожидает свободную сессию',now())).lastrowid
+ import ownership
+ if kind=='edit':ownership.guard(c,n)
+ provider=(get(c,n)['provider'] or default_provider(c)) if kind=='edit' else 'codex' if kind=='publish'else 'local'
+ return c.execute("INSERT INTO jobs(n,version,state,kind,approve,detail,stamp,provider) VALUES(?,?,'queued',?,?,?,?,?)",(n,vid,kind,int(approve),'Ожидает свободную сессию',now(),provider)).lastrowid
 def finish_job(c,jid,ok,body):
  job=one(c,'SELECT * FROM jobs WHERE id=?',(jid,));require(job and job['state']=='running','Задача уже остановлена')
  c.execute('UPDATE jobs SET state=?,detail=?,ended=? WHERE id=?',('done' if ok else 'failed',body,now(),jid))
  if not ok:c.execute("UPDATE notes SET state='draft',job=NULL WHERE job=? AND state='sent'",(jid,))
  log(c,job['n'],'info' if ok else 'error',body,job['output'] or job['version'])
 def approve(c,n,vid):
+ import ownership
+ ownership.approval(c,n)
  p=get(c,n);require(p['latest']==vid and not p['approved'],'Утвердить можно только текущую версию')
  v=version(c,n,vid);require(v['v']>0 and v['sha'],'Это предварительная сборка')
  require(not p['busy'],'Дождитесь готовности текущей версии')
  require(not one(c,"SELECT id FROM notes WHERE n=? AND state IN ('draft','sent')",(n,)),'Есть открытые правки. Сначала отправьте или снимите их.')
  require(not one(c,"SELECT id FROM jobs WHERE n=? AND state IN ('running','queued')",(n,)),'По фрагменту ещё идёт работа')
  require(Path(v['path']).exists()and sha(v['path'])==v['sha'],'Не удалось проверить файлы')
+ if ownership.identity(c):
+  c.execute("UPDATE seats SET epoch=epoch+1,holder='',who='',stage='',engine='',info='' WHERE n=? AND holder!=''",(n,))
  c.execute("UPDATE parts SET approved=?,stage='' WHERE n=?",(vid,n))
  log(c,n,'approved','Утверждена версия '+v['label'],vid)
  return export_job(c,n,vid,'release')
@@ -183,6 +248,7 @@ def safe_text(q):
  return s
 def act(body):
  n=body.get('n');vid=body.get('version');a=body.get('action')
+ if a=='provider':return choose_provider(body)
  require(type(n)==int and type(vid)==int,'Неверный номер фрагмента или версии')
  with tx(True)as c:
   p=get(c,n);v=version(c,n,vid)
@@ -210,10 +276,10 @@ def act(body):
   require(vid==p['latest'],'Уже есть новая версия. Откройте её для проверки.')
   if a=='submit':
    require(not p['approved'],'Фрагмент уже утверждён')
-   notes=select(c,"SELECT id FROM notes WHERE n=? AND state='draft'",(n,))
+   notes=select(c,"SELECT id FROM notes WHERE n=? AND state='draft' AND author IS NULL",(n,))
    require(notes,'Сначала сохраните замечания')
    job=export_job(c,n,vid,'edit',body.get('approve') is True)
-   c.execute("UPDATE notes SET state='sent',job=? WHERE n=? AND state='draft'",(job,n))
+   c.execute("UPDATE notes SET state='sent',job=? WHERE n=? AND state='draft' AND author IS NULL",(job,n))
    log(c,n,'sent','В очередь передано замечаний — '+str(len(notes)),vid)
    return {'job':job}
   if a=='approve':return {'job':approve(c,n,vid)}
@@ -254,7 +320,9 @@ def section_names():
  return sections
 def snapshot():
  with tx()as c:
-  parts=select(c,'SELECT n,title,latest,approved,stage,busy,touched,drive,uploaded FROM parts ORDER BY n')
+  preferred=default_provider(c)
+  sessions=select(c,'SELECT n,provider FROM sessions')
+  parts=select(c,'SELECT n,title,latest,approved,stage,busy,touched,drive,uploaded,provider,cover FROM parts ORDER BY n')
   versions=select(c,'SELECT id,n,v,label,first,frames,raw_start,raw_frames,source,summary,stamp,spans FROM versions ORDER BY n,v DESC')
   notes=select(c,"SELECT * FROM notes WHERE state!='removed' ORDER BY id DESC")
   events=select(c,'SELECT * FROM events ORDER BY id DESC LIMIT 1500')
@@ -263,7 +331,7 @@ def snapshot():
    v['spans']=json.loads(v['spans']or'[]')
    v['slides']=(not GENERIC and v['n']>0 and v['raw_frames']>0 and (MEDIA/f"{v['n']:02}"/f"v{v['v']:03}"/'slide.json').exists())
   for p in parts:
-   n=p['n'];p['versions']=[v for v in versions if v['n']==n];p['notes']=[x for x in notes if x['n']==n]
+   n=p['n'];p['sessions']=[r['provider']for r in sessions if r['n']==n];p['versions']=[v for v in versions if v['n']==n];p['notes']=[x for x in notes if x['n']==n]
    p['events']=[e for e in events if e['n']==n][:80]
    pj=[j for j in jobs if j['n']==n]
    p['jobs']=[j for j in pj if j['state']in('queued','running')]
@@ -272,7 +340,7 @@ def snapshot():
    p['sent']=sum(x['state']=='sent'for x in p['notes'])
    if GENERIC and not p['latest']:p['stage']='Подготовка видео'
    p['state']=('working' if p['busy']else 'error' if p['error']else 'approved'if p['approved']else 'working'if any(j['state']=='running'for j in p['jobs']) else 'queued'if p['jobs'] else 'notes'if p['drafts']else 'ready'if p['versions']and p['versions'][0]['v']>0 else 'draft')
-  return dict(parts=parts,order=sequence(),sections=section_names(),generic=GENERIC,project=PROJECT,completed=sum(bool(p['approved'])for p in parts),active=sum(bool(p['busy'])or any(j['state']=='running'for j in p['jobs'])for p in parts),last=events[0]['id']if events else 0)
+  return dict(provider=preferred,parts=parts,order=sequence(),sections=section_names(),generic=GENERIC,project=PROJECT,completed=sum(bool(p['approved'])for p in parts),active=sum(bool(p['busy'])or any(j['state']=='running'for j in p['jobs'])for p in parts),last=events[0]['id']if events else 0)
 def part_paths(n,v):
  ver=f'v{v:02}';d=Z/'episodes'/f'{n:02}_{ver}'
  if n==1 and v>=4:ver=f'v{v-1:02}'
