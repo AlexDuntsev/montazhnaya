@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111214"><meta name="local-token" content="__TOKEN__">
+<title>Монтажная</title>
+<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script><script defer src="/projects.js"></script>
+</head><body>
+<header>
+ <div class="brand"><img alt="" src="/icon.svg" width="33" height="33"><strong>Монтажная</strong></div>
+ <button class="project" id="projects"><i data-i="film"></i><span id="projectname">Все проекты</span><i data-i="chev"></i></button>
+ <div class="grow"></div>
+ <button id="watch" class="primary" hidden><i data-i="play"></i>Выпуск</button>
+ <button id="workers" title="Фоновые сессии"><span class="live"></span><span id="running"></span><i data-i="chev"></i></button>
+ <button class="plain" id="progress" title="Готовность выпуска"><span id="counts"></span><span id="gauge"></span></button>
+ <button id="keys" class="icon" title="Горячие клавиши (?)" aria-label="Горячие клавиши"><i data-i="keys"></i></button>
+</header>
+<section id="preparing" hidden aria-live="polite">
+ <div class="importpanel">
+  <span id="impState"></span><h1 id="impTitle"></h1>
+  <div id="impMeter"><div></div></div>
+  <p id="impMsg"></p>
+  <div class="row"><button id="browseWork" class="secondary">Все проекты</button><button id="retryImport" class="primary" hidden>Продолжить</button></div>
+ </div>
+</section>
+<div id="workspace">
+ <aside class="nav" id="nav">
+  <div class="sidebar-head"><h2>Фрагменты</h2><span class="count" id="clipcount"></span><span class="grow"></span>
+  <div class="filter"><button class="icon" id="filter" title="Отобрать фрагменты" aria-label="Фильтр"><i data-i="filter"></i></button><div id="filters" class="popup" hidden></div></div></div>
+  <div id="clips"></div>
+ </aside>
+ <main>
+  <div class="heading">
+   <button id="menu" class="icon" aria-label="Фрагменты"><i data-i="menu"></i></button>
+   <div class="titles"><span id="eyebrow"></span><h1 id="title"></h1></div>
+   <div class="grow"></div>
+   <div class="versions"><button id="version"></button><div id="history" class="popup" hidden></div></div>
+   <button id="accept" class="primary"></button>
+  </div>
+  <div class="center">
+   <div class="theater" id="theater">
+    <div id="screen">
+     <div id="viewport"><video id="video" playsinline preload="auto" tabindex="-1"></video></div>
+     <div id="focusbar" hidden><button id="gridFocus" title="Увеличить сетку Zoom · Z">Zoom</button><button id="slideFocus" title="Увеличить презентацию · S">Слайд</button><button id="resetFocus" hidden title="Вернуть весь исходник · Esc">Весь кадр</button></div>
+     <button id="bigplay" aria-label="Воспроизвести"><i data-i="play"></i></button>
+     <div id="screenmsg" hidden></div>
+     <div class="loadring" id="buffer" hidden></div>
+    </div>
+    <div class="deck">
+     <div id="rail"><div class="track"><div id="range"></div><div id="viewed"></div><div id="handle"></div></div><div id="marks"></div><input id="seek" type="range" min="0" max="1" value="0" step="1" aria-label="Перемотка"><div id="tip" hidden></div></div>
+     <div class="transport">
+      <button class="icon" id="toggle" aria-label="Пуск или пауза" title="Пуск или пауза · Пробел"><i data-i="play"></i></button>
+      <button class="icon" id="back" title="Предыдущий кадр · ←" aria-label="Предыдущий кадр"><i data-i="back"></i></button>
+      <button class="icon" id="next" title="Следующий кадр · →" aria-label="Следующий кадр"><i data-i="next"></i></button>
+      <div class="time"><button id="time" title="Перейти ко времени">00:00</button><em>/</em><span id="duration">00:00</span></div>
+      <div class="grow"></div>
+      <button id="speed" title="Скорость воспроизведения">1×</button>
+      <div class="audio"><button id="mute" class="icon" aria-label="Звук" title="Звук · M"><i data-i="speaker"></i></button><input id="volume" aria-label="Громкость" type="range" min="0" max="1" value="1" step=".025"></div>
+      <button id="full" class="icon" title="На весь экран · F" aria-label="На весь экран"><i data-i="expand"></i></button>
+     </div>
+    </div>
+   </div>
+   <section class="modes">
+    <div class="switch" id="lanes">
+     <button id="film"><i data-i="edit"></i>Монтаж</button>
+     <button id="raw"><i data-i="grid"></i><span id="rawlabel">Исходник</span></button>
+    </div>
+    <button id="link" class="subtle" title="Сопоставить время · R"><i data-i="swap"></i><span></span></button>
+    <div class="grow"></div>
+    <a id="download" title="Сохранить отдельный MP4" class="icon" download><i data-i="download"></i></a>
+   </section>
+   <div id="mapping" hidden></div>
+   <div id="oldver" hidden></div>
+   <section class="info" id="info"></section>
+   <div class="bottom"><button id="prevpart" class="plain"></button><span class="grow"></span><button id="nextpart" class="plain"></button></div>
+  </div>
+ </main>
+ <aside class="conversation">
+  <div class="tabs"><button class="tab selected" id="commenttab">Правки <span class="count" id="noteCount">0</span></button><button class="tab" id="activitytab">Сессия<span id="sessiondot"></span></button></div>
+  <div class="pane" id="comments">
+   <div class="compose" id="compose">
+    <div class="composebox">
+     <div class="row"><button id="pin" title="Время комментария"><i data-i="clock"></i><b></b></button><span id="lane"></span><div class="grow"></div><button id="markrange" title="Задать отрезок · I / O"><i data-i="inout"></i><span>Отрезок</span></button></div>
+     <textarea id="note" rows="3" placeholder="Что поправить в этом месте?" maxlength="6000"></textarea>
+     <div class="row"><button id="reset" class="plain" title="Вернуться к текущему кадру">Сбросить</button><div class="grow"></div><button id="save" disabled>Сохранить <i data-i="enter"></i></button></div>
+    </div>
+    <div id="inouthint" hidden></div>
+   </div>
+   <div id="notehead" hidden><span>Комментарии</span><button id="doneToggle">Скрыть учтённые</button></div>
+   <div id="notes" class="items"></div>
+   <div id="outbox"></div>
+  </div>
+  <div class="pane" id="activity" hidden><div id="sessionhead"></div><div class="items" id="log"></div></div>
+ </aside>
+</div>
+<div id="mask" hidden></div>
+<dialog id="dialog"><div id="dialogbody"></div></dialog>
+<div id="toast" hidden role="status"></div>
+</body></html>
