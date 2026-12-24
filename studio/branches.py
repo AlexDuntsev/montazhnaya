@@ -683,7 +683,7 @@ def notes_in(db,c,msg,vid):
             continue
         c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
                    VALUES(?,?,?,?,?,?,?,?,?,?,'done',?,?)""",
-                  (n,v['id'],lane,at,end,db.source_for(v,lane,at),text,now(),nonce,co.author(row['author']),
+                  (n,v['id'],lane,at,end,db.source_for(v,lane,at,c),text,now(),nonce,co.author(row['author']),
                    vid,int(row.get('whole')==1)))
 
 
@@ -859,6 +859,54 @@ def approval(c,n):
             'Сначала объедините параллельные версии и дождитесь передачи всех веток.')
     require(not outstanding(c,n),'Дождитесь передачи версии на Диск.')
     require(not any(a['device']!=actor(c) for a in members(s)),'Часть у соавтора. Освободите или перехватите её.')
+
+
+def intro_maps(c):
+    """Derive the frame correspondence for a legacy split-screen intro.
+
+    Original intros have two equal-length views and no explicit source map.
+    Their descendants keep the old on-disk/Drive format so that 0.1.1 peers
+    can still verify the clips. Rebuild the map only for the player and notes.
+    """
+    import reconcile
+    clips={x['id']:x for x in select(c,
+        'SELECT id,frames,raw_frames,source,spans FROM versions WHERE n=0 AND raw_frames>0')}
+    result={}
+    for vid,v in clips.items():
+        if v['frames']==v['raw_frames'] and not json.loads(v['spans'] or '[]'):
+            lo=v['source'] or 0
+            result[vid]=[[lo,lo+v['frames'],0,'cut']]
+            v['spans']=enc(result[vid])
+    if not result or not one(c,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'"):
+        return result
+    nodes={x['id']:x for x in select(c,'SELECT id,vid,parents,kind,plan FROM nodes WHERE n=0')}
+    todo={}
+    for x in nodes.values():
+        if x['kind'] not in ('cut','merge') or not x['plan'] or x['vid'] not in clips:
+            continue
+        parents=json.loads(x['parents'])
+        base=common(nodes,parents) if x['kind']=='merge' else parents[0]
+        ids={lane:nodes[key]['vid'] for lane,key in zip(('film','left','right'),[base,*parents])}
+        if x['vid'] not in ids.values() and all(vid in clips for vid in ids.values()):
+            todo[x['vid']]=(ids,json.loads(x['plan']))
+    # A peer can receive approved descendants before their archived parents.
+    while todo:
+        ready=[vid for vid,(ids,_) in todo.items() if not todo.keys() & ids.values()]
+        if not ready:
+            break
+        for vid in ready:
+            ids,plan=todo.pop(vid)
+            tracks={lane:clips[key] for lane,key in ids.items()}
+            if not any(key in result for key in ids.values()):
+                continue
+            try:
+                spans=reconcile.mapping(tracks,plan)
+            except Conflict:
+                continue
+            result[vid]=spans
+            clips[vid]['spans']=enc(spans)
+    return result
+
 
 
 def changes(item,nodes,versions):

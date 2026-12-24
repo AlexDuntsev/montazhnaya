@@ -317,7 +317,7 @@ def checked_suggestions(db,c,n,msg,vid):
         else:
             c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
                    VALUES(?,?,?,?,?,?,?,?,?,?,'done',?,?)""",
-                      (n,v['id'],lane,at,end,db.source_for(v,lane,at),text,now(),nonce,co.author(row['author']),
+                      (n,v['id'],lane,at,end,db.source_for(v,lane,at,c),text,now(),nonce,co.author(row['author']),
                        vid,int(row.get('whole')==1)))
 
 

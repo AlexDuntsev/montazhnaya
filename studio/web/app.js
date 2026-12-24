@@ -128,8 +128,7 @@ function switchLane(newlane,sync=false,autoplay=false){
  if(!version||newlane===lane||!version.raw_frames)return;
  let to=0;
  if(sync){
-  if(n===0&&!data.generic)to=frame();
-  else if(raw()){
+  if(raw()){
    let it=rawSpan(frame());if(it?.[2]!=null)to=it[2]+frame()+version.source-it[0];else{toast('Этот отрезок вырезан из монтажа');return}
   }else{
    let x=frame(),it=version.spans.find(([l,r,start])=>start!=null&&x>=start&&x<start+r-l);

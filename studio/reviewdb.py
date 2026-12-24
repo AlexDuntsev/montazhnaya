@@ -132,9 +132,14 @@ def mark(n,body,busy=True):
   get(c,n)
   c.execute('UPDATE parts SET stage=?,busy=? WHERE n=?',(body,int(busy),n))
   log(c,n,'work' if busy else 'info',body)
-def source_for(v,lane,at):
+def paired_intro():
+ return not GENERIC or not BOARD.get('teamGeneric',True)
+def source_for(v,lane,at,c=None):
  if lane=='raw':return (v['source'] or 0)+at
- for l,r,x,tag in json.loads(v['spans']or'[]'):
+ spans=json.loads(v['spans']or'[]')
+ if c is not None and v['n']==0 and paired_intro():
+  spans=branches.intro_maps(c).get(v['id'],spans)
+ for l,r,x,tag in spans:
   if x is not None and x<=at<x+(r-l):return l+at-x
  return None
 def probe(path):
@@ -273,7 +278,7 @@ def act(body):
    length=v['frames']if lane=='film'else v['raw_frames']
    require(type(at)==int and 0<=at<length,'Нет такого кадра')
    require(until is None or type(until)==int and at<until<=length,'Выберите конец после начала')
-   src=source_for(v,lane,at) if GENERIC or n!=0 else None
+   src=source_for(v,lane,at,c)
    note=c.execute('INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce) VALUES(?,?,?,?,?,?,?,?,?)',(n,vid,lane,at,until,src,safe_text(body.get('text')),now(),nonce)).lastrowid
    log(c,n,'note','Замечание к '+('монтажу'if lane=='film'else'записи')+' · '+tc(at),vid)
    return {'id':note}
@@ -340,8 +345,9 @@ def snapshot():
   notes=select(c,"SELECT * FROM notes WHERE state!='removed' ORDER BY id DESC")
   events=select(c,'SELECT * FROM events ORDER BY id DESC LIMIT 1500')
   jobs=select(c,'SELECT * FROM jobs WHERE state!="cancelled" ORDER BY id DESC LIMIT 500')
+  intro=branches.intro_maps(c) if paired_intro() else {}
   for v in versions:
-   v['spans']=json.loads(v['spans']or'[]')
+   v['spans']=intro.get(v['id']) or json.loads(v['spans']or'[]')
    v['slides']=(not GENERIC and v['n']>0 and v['raw_frames']>0 and (MEDIA/f"{v['n']:02}"/f"v{v['v']:03}"/'slide.json').exists())
   for p in parts:
    n=p['n'];p['sessions']=[r['provider']for r in sessions if r['n']==n];p['versions']=[v for v in versions if v['n']==n];p['notes']=[x for x in notes if x['n']==n]

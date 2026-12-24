@@ -219,7 +219,7 @@ def receive(db,config,doc,filename):
             require(v,'Не удалось сопоставить замечание с версией. Нужна проверка на основном Mac.')
             lane,at,end,text,nonce=note_fields(row,v)
             current = current and v['id']==p['latest']
-            src=db.source_for(v,lane,at) if db.GENERIC or n else None
+            src=db.source_for(v,lane,at,c)
             ins=c.execute("""INSERT OR IGNORE INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,whole)
                              VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                           (n,v['id'],lane,at,end,src,text,now(),nonce,who,int(row.get('whole')==1)))
@@ -368,7 +368,7 @@ def apply_state(db,config,doc):
             require(state,'Неверный статус правки.')
             done=(db.one(c,'SELECT id FROM versions WHERE n=? AND sha=?',(n,r['done_sha'])) if r.get('done_sha') else
                   db.one(c,'SELECT id FROM versions WHERE n=? AND v=?',(n,r.get('done'))))
-            src=db.source_for(v,lane,at) if doc['generic'] or n else None
+            src=db.source_for(v,lane,at,c)
             c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(nonce) DO UPDATE SET
                          state=excluded.state,resolved=excluded.resolved,text=excluded.text

@@ -83,6 +83,29 @@ def algorithms():
     blocked(lambda:reconcile.normalize(plan((0,81,dict(lane='right'))),dict(film=base,right=base)))
     print('OK — three-way alignment, caption retiming, crop/audio combination, incompatible changes and bounds',flush=True)
 
+    # Existing intro pairs had no timeline. The two cuts remove 2 and 3
+    # frames. A merge using both rendered sides must preserve the gaps.
+    import sqlite3,contextlib
+    with contextlib.closing(sqlite3.connect(':memory:')) as c:
+        c.row_factory=sqlite3.Row
+        c.execute('CREATE TABLE versions(id,n,source,frames,raw_frames,spans)')
+        c.execute('CREATE TABLE nodes(id,n,vid,parents,kind,plan)')
+        for k,size in enumerate((20,18,17,15,12),1):
+            c.execute('INSERT INTO versions VALUES(?,0,NULL,?,20,?)',(k,size,'[]' if k==1 else '[[0,20,null,"out"]]'))
+        def node(key,kind,parents,shots):
+            c.execute('INSERT INTO nodes VALUES(?,0,?,?,?,?)',
+                      (key,key,json.dumps(parents),kind,json.dumps(shots) if shots else None))
+        node(1,'base',[],None)
+        node(5,'cut',[4],plan((3,15)))  # arrived before the earlier decisions
+        node(3,'cut',[1],plan((0,10),(13,20)))
+        node(2,'cut',[1],plan((0,4),(6,20)))
+        node(4,'merge',[2,3],plan((0,8,dict(lane='left')),(10,17,dict(lane='right'))))
+        maps=branches.intro_maps(c)
+        assert maps[4]==[[0,4,0,'cut'],[4,6,None,'out'],[6,10,4,'cut'],[10,13,None,'out'],[13,20,8,'cut']]
+        assert maps[5][-1]==[13,20,5,'cut']
+        assert c.execute('SELECT spans FROM versions WHERE id=1').fetchone()[0]=='[]'
+    print('OK — paired intro positions after out-of-order imports, both agent lanes and a further edit',flush=True)
+
 
 def test_branches(host,folder,await_jobs):
     algorithms()

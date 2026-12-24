@@ -4,7 +4,7 @@ import library,batches,plistlib
 import http.server,urllib.parse,socket,secrets,logging,mimetypes,threading,signal,traceback
 WEB=Path(__file__).parent/'web'
 PLIST=WEB.parent.parent.parent/'Info.plist' if WEB.parent.parent.name=='Resources' else WEB.parent/'Info.plist'
-VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.1'
+VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.2'
 PORT=int(os.environ.get('PITCH_PORT','48261'))
 HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
 TOKEN=secrets.token_urlsafe(27)
