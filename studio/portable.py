@@ -160,11 +160,16 @@ def revise(db,worker,renderer,j,v,notes,work):
         pair=work/'joined.mp4'
         worker.combine_review(out,raw,pair,work,frames,v['raw_frames'],v['raw_start'] or 0)
         ch=dict(a=frames,b=frames+v['raw_frames'],src=v['source'],spans=remap(v,plan),slides=slides)
-    number=v['v']+1
+    with db.tx() as c:
+        number=c.execute('SELECT MAX(v)+1 FROM versions WHERE n=?',(n,)).fetchone()[0]
     while worker.version_path(n,number,'film.mp4').is_file():
         number+=1
     label=f'v{number:02}'
-    vid=db.register(n,number,label,out,summary[:800],pair,ch,job=j['id'],portable_plan=plan)
+    vid=db.register(n,number,label,out,summary[:800],pair,ch,job=j['id'],portable_plan=plan,direct=direct.exists())
     if pair:
-        save_desktop(db,n,v,pair,label)
+        with db.tx() as c:
+            current=db.get(c,n)['latest']==vid
+            label=db.version(c,n,vid)['label']
+        if current:
+            save_desktop(db,n,v,pair,label)
     return vid

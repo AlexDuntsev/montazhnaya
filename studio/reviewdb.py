@@ -147,7 +147,8 @@ def probe(path):
 def poster(path,at,dest):
  r=subprocess.run([BIN/'ffmpeg','-nostdin','-v','error','-y','-threads','2','-ss',str(at/30),'-protocol_whitelist','file','-i',path,'-frames:v','1','-vf','scale=416:234:force_original_aspect_ratio=decrease,pad=416:234:(ow-iw)/2:(oh-ih)/2','-q:v','3',dest])
  require(r.returncode==0 and dest.exists(),'Не удалось прочитать кадр')
-def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='',first=0,frames=None,move_latest=True,thumb=36,job=None,transfer=None,portable_plan=None):
+import branches
+def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='',first=0,frames=None,move_latest=True,thumb=36,job=None,transfer=None,portable_plan=None,direct=False):
  import ownership
  base=MEDIA/f'{n:02}'/f'v{v:03}'
  if transfer is not None:
@@ -190,14 +191,21 @@ def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='
   vid=c.execute('INSERT INTO versions(n,v,label,path,first,frames,raw,raw_start,raw_frames,source,spans,summary,sha,poster,stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(n,v,label,str(file),first,frames,str(raw)if raw else None,rs,rf,source,enc(spans),summary,digest,str(img),now())).lastrowid
   if move_latest:
    if job:
-    ownership.guard(c,n)
-    j=one(c,'SELECT * FROM jobs WHERE id=? AND n=? AND state="running"',(job,n))
-    require(j and j['version']==p['latest'],'Базовая версия изменилась. Результат сохранён отдельно.')
+    j=one(c,"SELECT * FROM jobs WHERE id=? AND n=? AND state='running'",(job,n))
+    require(j,'Сессия была остановлена. Монтаж сохранён отдельно.')
+    if ownership.identity(c) and branches.pinned(c,job):
+     raised=branches.capture(sys.modules[__name__],c,j,vid,portable_plan,(chapter or {}).get('slides'),direct)
+     c.execute("UPDATE notes SET state='done',resolved=? WHERE job=?",(vid,job))
+     c.execute("UPDATE jobs SET output=? WHERE id=?",(vid,job))
+     if not raised:return vid
+    else:
+     ownership.guard(c,n)
+     require(j['version']==p['latest'],'Базовая версия изменилась. Результат сохранён отдельно.')
    require(not p['approved'] or approved,'Сначала верните фрагмент на доработку')
    require(not p['latest'] or version(c,n,p['latest'])['v']<v,'Номер новой версии должен быть больше прежнего')
    if transfer is not None:
     ownership.record_cut(sys.modules[__name__],c,transfer,vid,p['latest'])
-   elif portable_plan is not None and job:
+   elif portable_plan is not None and job and not (ownership.identity(c) and branches.pinned(c,job)):
     ownership.queue_cut(c,job,vid,p['latest'],portable_plan,(chapter or {}).get('slides',False))
    c.execute("UPDATE parts SET latest=?,approved=?,busy=0,stage='',drive=?,uploaded=? WHERE n=?",(vid,vid if approved else None,drive,vid if drive else None,n))
    if job:
@@ -220,9 +228,11 @@ def choose_provider(body):
  return {}
 def export_job(c,n,vid,kind='edit',approve=False):
  import ownership
- if kind=='edit':ownership.guard(c,n)
- provider=(get(c,n)['provider'] or default_provider(c)) if kind=='edit' else 'codex' if kind=='publish'else 'local'
- return c.execute("INSERT INTO jobs(n,version,state,kind,approve,detail,stamp,provider) VALUES(?,?,'queued',?,?,?,?,?)",(n,vid,kind,int(approve),'Ожидает свободную сессию',now(),provider)).lastrowid
+ if kind in ('edit','resolve'):ownership.guard(c,n)
+ provider=(get(c,n)['provider'] or default_provider(c)) if kind in ('edit','resolve') else 'codex' if kind=='publish'else 'local'
+ job=c.execute("INSERT INTO jobs(n,version,state,kind,approve,detail,stamp,provider) VALUES(?,?,'queued',?,?,?,?,?)",(n,vid,kind,int(approve),'Ожидает свободную сессию',now(),provider)).lastrowid
+ if kind=='edit' and ownership.identity(c):branches.bind(c,job,n)
+ return job
 def finish_job(c,jid,ok,body):
  job=one(c,'SELECT * FROM jobs WHERE id=?',(jid,));require(job and job['state']=='running','Задача уже остановлена')
  c.execute('UPDATE jobs SET state=?,detail=?,ended=? WHERE id=?',('done' if ok else 'failed',body,now(),jid))
@@ -240,6 +250,7 @@ def approve(c,n,vid):
  if ownership.identity(c):
   c.execute("UPDATE seats SET epoch=epoch+1,holder='',who='',stage='',engine='',info='' WHERE n=? AND holder!=''",(n,))
  c.execute("UPDATE parts SET approved=?,stage='' WHERE n=?",(vid,n))
+ if ownership.identity(c):branches.reset(c,n)
  log(c,n,'approved','Утверждена версия '+v['label'],vid)
  return export_job(c,n,vid,'release')
 def safe_text(q):
@@ -289,6 +300,8 @@ def act(body):
    c.execute("UPDATE jobs SET state='cancelled' WHERE n=? AND state='queued' AND kind IN ('release','publish')",(n,))
    c.execute("UPDATE jobs SET state='cancelled' WHERE kind='merge' AND state='queued'")
    c.execute("UPDATE parts SET approved=NULL,stage='' WHERE n=?",(n,))
+   import ownership
+   if ownership.identity(c):branches.reset(c,n)
    log(c,n,'info','Возвращено на доработку. Прежняя версия сохранена.',vid);return {}
   if a=='retryEdit':
    require(not p['approved']and not p['busy'],'Задача уже обрабатывается')
@@ -301,7 +314,7 @@ def act(body):
    require(j and p['approved']==vid and not one(c,"SELECT id FROM jobs WHERE n=? AND state IN ('running','queued')",(n,)),'Нет задачи для повтора')
    return {'job':export_job(c,n,vid,j['kind'])}
   if a=='cancel':
-   j=one(c,"SELECT * FROM jobs WHERE n=? AND id=? AND state='queued' AND kind='edit'",(n,body.get('job')))
+   j=one(c,"SELECT * FROM jobs WHERE n=? AND id=? AND state='queued' AND kind IN ('edit','resolve')",(n,body.get('job')))
    require(j,'Сессия уже взяла замечания в работу')
    c.execute("UPDATE notes SET state='draft',job=NULL WHERE job=?",(j['id'],))
    c.execute("UPDATE jobs SET state='cancelled' WHERE id=?",(j['id'],))
@@ -336,6 +349,12 @@ def snapshot():
    pj=[j for j in jobs if j['n']==n]
    p['jobs']=[j for j in pj if j['state']in('queued','running')]
    p['error']=pj[0] if pj and pj[0]['state']=='failed'and pj[0]['version']==p['latest']else None
+   # Keeping the current video is a valid resolution even when its ID stays the same.
+   if p['error'] and p['error']['kind']=='resolve':
+    w=branches.pinned(c,p['error']['id'])
+    s=branches.stream(c,n)
+    if not w or not s or w['root']!=s['root'] or not set(json.loads(w['spec'])['parents'])<=set(json.loads(s['heads'])):
+     p['error']=None
    p['drafts']=sum(x['state']=='draft'for x in p['notes'])
    p['sent']=sum(x['state']=='sent'for x in p['notes'])
    if GENERIC and not p['latest']:p['stage']='Подготовка видео'

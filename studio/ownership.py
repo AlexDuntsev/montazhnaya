@@ -1,9 +1,5 @@
-"""One authoritative assignment per fragment, with an explicit, durable hand-off.
-
-Only the coordinator can give a grant. A disconnected editor keeps its grants,
-and disables the local render queue *before* asking the coordinator to return one.
-Mutable files / timeouts would permit two people to render the same part.
-"""
+"""Local admission, activity, and compatibility with pre-branch review projects."""
+import branches
 import base64
 import hashlib
 import json
@@ -40,6 +36,9 @@ def install(db, cfg):
             c.execute('INSERT OR IGNORE INTO seats(n) VALUES(?)',(n,))
 
 
+    branches.install(db,cfg)
+
+
 def identity(c):
     return one(c,"SELECT value FROM preferences WHERE key='device'")
 
@@ -49,17 +48,20 @@ def local(c,n):
     if not device:
         return True
     s=one(c,'SELECT holder,pending FROM seats WHERE n=?',(n,))
-    return bool(s and s['holder']==device['value'] and not s['pending'])
+    stream=branches.stream(c,n)
+    owner=branches.ticket(stream,device['value']) if stream else s and s['holder']==device['value']
+    return bool(s and owner and not s['pending'])
 
 
 def guard(c,n):
-    require(local(c,n),'Сначала возьмите эту часть в работу и дождитесь подтверждения.')
+    require(local(c,n),'Сначала возьмите эту часть в работу и синхронизируйте с Диском.')
 
 
 def approval(c,n):
     device=identity(c)
     if not device:
         return
+    branches.approval(c,n)
     row=one(c,'SELECT holder,pending FROM seats WHERE n=?',(n,))
     require(row and not row['pending'] and row['holder'] in ('',device['value']),
             'Часть у соавтора. Утвердить её можно после передачи.')
@@ -94,7 +96,7 @@ def checked(db,c,t,who=None):
     seat=one(c,'SELECT * FROM seats WHERE n=?',(n,))
     require(seat and seat['epoch']==t['epoch'],'Часть уже заняли или передали. Обновите список.')
     if who:
-        require(seat['holder']==who,'Этой частью занимается другая монтажная.')
+        require(seat['holder']==who or branches.progress_ok(c,n,who,t['epoch']),'Этой частью занимается другая монтажная.')
     require(stamp(db,c,n)==t,'Версия уже обновилась. Проверьте её перед выбором.')
     return p,seat
 
@@ -114,40 +116,7 @@ def transfer(db,c,kind,rows,device,name):
 
 
 def change(ctx,body):
-    cfg=ctx.team.cfg
-    db=ctx.db
-    kind=body.get('mode')
-    items=body.get('targets')
-    require(kind in ('claim','release') and type(items) is list and 0<len(items)<=500,'Выберите фрагменты.')
-    with db.tx(True) as c:
-        seen=set()
-        targets=[]
-        for item in items:
-            n=item['n']
-            require(type(n) is int and n not in seen,'Проверьте выбор.')
-            seen.add(n)
-            p=db.get(c,n)
-            seat=one(c,'SELECT * FROM seats WHERE n=?',(n,))
-            ref=stamp(db,c,n)
-            require(p['latest']==item['version'] and ref['epoch']==item['epoch'],'Уже есть изменения. Откройте список заново.')
-            require(not busy(c,n) and not p['busy'] and not seat['pending'],'Дождитесь завершения работы.')
-            if kind=='claim':
-                require(not seat['holder'] and not p['approved'],'Эту часть уже заняли или утвердили.')
-            else:
-                guard(c,n)
-                require(not ctx.peer or seat['synced']>=ref['v'],'Сначала передайте новую версию на Диск.')
-                require(not one(c,"SELECT 1 FROM requests WHERE state IN ('new','sent') AND kind IN ('art','cut')"),
-                        'Дождитесь подтверждения новых версий и обложек.')
-            targets.append(ref)
-        if ctx.peer:
-            key=task(c,cfg,kind,dict(targets=targets))
-            for n in seen:
-                c.execute("UPDATE seats SET pending=?,info='' WHERE n=?",(key,n))
-                db.log(c,n,'info','Запрос на закрепление.' if kind=='claim' else 'Передаю часть.',db.get(c,n)['latest'])
-        else:
-            transfer(db,c,kind,targets,cfg['device'],cfg['name'])
-    ctx.team.wake.set()
-    return dict(pending=ctx.peer,count=len(targets))
+    return branches.change(ctx,body)
 
 
 def read_owners(db,c,doc):
@@ -157,6 +126,9 @@ def read_owners(db,c,doc):
     for s in seats:
         p=doc['parts'][s['n']]
         p['owner']=dict(device=s['holder'],name=s['who'],epoch=s['epoch'])
+        stream=branches.stream(c,s['n'])
+        if stream:
+            p['stream']=json.loads(stream['seed'])
         if s['holder'] and not local(c,s['n']):
             p['remote']=dict(stage=s['stage'],engine=s['engine'])
     doc['ack']=select(c,'SELECT id,device,ok,detail FROM outcomes ORDER BY stamp DESC LIMIT 3000')
@@ -166,14 +138,18 @@ def view(ctx,data):
     db=ctx.db
     cfg=ctx.team.cfg
     with db.tx() as c:
-        rows=select(c,'SELECT * FROM seats ORDER BY n')
-    for s in rows:
+        _view(c,cfg,data,ctx.peer)
+
+
+def _view(c,cfg,data,peer):
+    for s in select(c,'SELECT * FROM seats ORDER BY n'):
         p=data['parts'][s['n']]
         mine=s['holder']==cfg['device']
         p['owner']=dict(name=s['who'],epoch=s['epoch'],mine=mine,held=bool(s['holder']),
                         pending=bool(s['pending']),info=s['info'],
-                        waiting=bool(ctx.peer and mine and s['synced']<next((v['v'] for v in p['versions'] if v['id']==p['latest']),0)))
-        if not mine and s['holder'] and not p['jobs'] and s['stage'] in ('running','queued'):
+                        waiting=bool(peer and mine and s['synced']<next((v['v'] for v in p['versions'] if v['id']==p['latest']),0)))
+        branches.describe_part(c,s['n'],p,cfg['device'])
+        if not p['owner']['mine'] and s['holder'] and not p['jobs'] and s['stage'] in ('running','queued'):
             p['jobs']=[dict(id=0,state=s['stage'],kind='edit',provider=s['engine'] or 'local',
                             detail='Задача на Mac соавтора · '+s['who'])]
             p['state']='working' if s['stage']=='running' else 'queued'
@@ -188,6 +164,14 @@ def apply_grants(db,c,cfg,doc):
         require((not device or UUID.fullmatch(device)) and isinstance(name,str) and len(name)<=48 and
                 type(epoch) is int and 0<=epoch<10**10,'Проверьте назначение части.')
         old=one(c,'SELECT * FROM seats WHERE n=?',(n,))
+        if p.get('stream') or branches.stream(c,n):
+            if old['epoch']==epoch and old['holder']==device:
+                remote=p.get('remote',{})
+                stage=remote.get('stage','')
+                engine=remote.get('engine','')
+                if stage in ('','running','queued') and engine in ('','local',*providers.NAMES):
+                    c.execute('UPDATE seats SET stage=?,engine=? WHERE n=?',(stage,engine,n))
+            continue
         require(old['epoch']<=epoch,'Устаревшее назначение части.')
         require(old['epoch']!=epoch or old['holder']==device,'Назначение изменилось без передачи.')
         if old['holder']==cfg['device'] and device!=old['holder']:
@@ -234,12 +218,14 @@ def local_cuts(sync,remote):
     with db.tx() as c:
         versions=select(c,"""SELECT h.base,h.vid,h.plan,j.id AS task FROM handovers h
                     JOIN jobs j ON j.output=h.vid AND j.kind='edit' AND j.state='done'
-                    WHERE NOT EXISTS (SELECT id FROM requests WHERE ref='v-'||h.vid) ORDER BY h.vid""")
+                    WHERE NOT EXISTS (SELECT id FROM requests WHERE ref='v-'||h.vid)
+                      AND NOT EXISTS (SELECT 1 FROM nodes WHERE vid=h.vid) ORDER BY h.vid""")
     for item in versions:
         with db.tx() as c:
             v=one(c,'SELECT * FROM versions WHERE id=?',(item['vid'],))
             n=v['n']
-            guard(c,n)
+            if not local(c,n):
+                continue
             basis=db.version(c,n,item['base'])
             s=one(c,'SELECT * FROM seats WHERE n=?',(n,))
             ref=dict(n=n,v=basis['v'],sha=basis['sha'],epoch=s['epoch'])
@@ -292,7 +278,10 @@ def progress(sync):
 
 
 def send(sync,remote):
-    progress(sync)
+    with sync.db.tx() as c:
+        legacy=not one(c,'SELECT 1 FROM streams')
+    if legacy:
+        progress(sync)
     local_cuts(sync,remote)
     db=sync.db
     with db.tx() as c:
@@ -408,10 +397,16 @@ def inbound(sync,remote,listing):
             require(kind in OPS and msg['device']!=sync.cfg['device'],'Неверное назначение части.')
             who=co.author(msg['user'])
             if kind=='cut':
-                import_cut(sync,remote,msg)
+                if branches.legacy_cut(sync,remote,msg):
+                    with db.tx(True) as c:
+                        result(c,msg)
+                else:
+                    import_cut(sync,remote,msg)
             else:
                 with db.tx(True) as c:
                     if kind in ('claim','release'):
+                        require(not any(branches.stream(c,t['n']) for t in msg['targets']),
+                                'Обновите Монтажную до 0.1.1. Распределение теперь работает напрямую через Диск.')
                         transfer(db,c,kind,msg['targets'],msg['device'],who)
                     elif kind=='art':
                         token=batches.save_cover(db,msg['image'])

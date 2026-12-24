@@ -22,7 +22,7 @@ PYLIB = f'python{sys.version_info.major}.{sys.version_info.minor}'
 PYTHON = Path(sys.base_prefix)
 BACKEND = (
     'server.py', 'library.py', 'reviewdb.py', 'slots.py', 'workers.py',
-    'project.py', 'assemble.py', 'providers.py', 'driveio.py', 'collaboration.py', 'batches.py', 'bootstrap.py', 'ownership.py', 'portable.py',
+    'project.py', 'assemble.py', 'providers.py', 'driveio.py', 'collaboration.py', 'batches.py', 'bootstrap.py', 'ownership.py', 'portable.py', 'branches.py', 'reconcile.py',
 )
 WEB = ('index.html', 'app.css', 'app.js', 'projects.js', 'team.js', 'team.css', 'icon.svg', 'font.ttf')
 
@@ -104,6 +104,7 @@ def test(app: Path, work: Path):
     # Copy just the tests so that all application imports come from the packaged code.
     shutil.copy2(CODE / 'test_studio.py', work)
     shutil.copy2(CODE / 'test_team.py', work)
+    shutil.copy2(CODE / 'test_branches.py', work)
     run(rt / 'bin' / 'python3', '-B', '-s', work / 'test_studio.py', '--blank', cwd=work, env=env)
     run('/usr/bin/codesign', '--verify', '--deep', '--strict', app)
 

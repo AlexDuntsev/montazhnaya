@@ -29,6 +29,8 @@ class Context:
    self.db=pitch
    import workers
    self.worker=workers
+   import project
+   self.project=project
   self.peer=bool((self.db.BOARD or {}).get('peer'))
   if self.start:self.jobs=self.worker.Dispatcher()
  def recover(self):
@@ -64,6 +66,10 @@ class Context:
    if action=='assignment':
     require(self.team,'Подключите проект к Диску.')
     return ownership.change(self,body)
+   if action=='resolve':
+    require(self.team,'Подключите проект к Диску.')
+    import reconcile
+    return reconcile.resolve(self,body)
    if action=='batch':return batches.apply(self,body)
    if action=='dispatch':return batches.dispatch_received(self,body)
    if self.peer:
@@ -85,6 +91,9 @@ class Context:
      result={}
     self.team.wake.set()
     return result
+   if self.team and not self.peer and action=='approve':
+    import branches
+    branches.check_before_publish(self.team,body.get('n'))
    result=self.db.act(body)
    if self.team and action not in ('save','amend'):self.team.wake.set()
    if result.get('job') and self.jobs:self.jobs.kick()

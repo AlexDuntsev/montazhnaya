@@ -117,7 +117,7 @@ def timeline(plan,p):
  if cur<p['stop']:ranges.append([cur,p['stop'],None,'out'])
  return dict(a=0,b=p['stop']-start,src=start,spans=sorted(ranges,key=lambda s:s[0]))
 
-def makevideo(plan,src,work,out,extra=None,offset=0):
+def makevideo(plan,src,work,out,extra=None,offset=0,angles=None):
  # All values in this graph are validated numbers. The text is read from private UTF-8 files.
  import textwrap
  work.mkdir(parents=True,exist_ok=True)
@@ -125,7 +125,7 @@ def makevideo(plan,src,work,out,extra=None,offset=0):
  for i,s in enumerate(plan['shots']):
   n=s['b']-s['a'];nframes+=n
   rawshot=s.get('lane')=='raw'
-  video=extra if rawshot else src
+  video=extra if rawshot else (angles or {}).get(s.get('lane','film'),src)
   require(video,'Нет соответствующего исходника.')
   params+=['-threads','1','-ss',str((s['a']+(offset if rawshot else 0))/30),'-t',str(n/30+.08),'-i',str(video)]
   img=f"[{i}:v:0]fps=30:start_time=0,tpad=stop_mode=clone:stop_duration=0.15,trim=end_frame={n},setpts=N/(30*TB)"

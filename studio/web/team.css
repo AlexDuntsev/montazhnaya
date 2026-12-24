@@ -125,3 +125,38 @@ header .teamtool svg,.bulkButton svg{width:17px;height:17px;stroke:currentColor;
 #coord{max-width:68%}
 @media(min-width:1081px) and (max-width:1375px){#partOwner{font-size:12px;padding:0 10px}.heading{flex-wrap:wrap}.heading .titles{flex:1;min-width:170px}.heading #title{font-size:24px}}
 @media(max-width:980px){#provider{font-size:12px}#projectname{max-width:110px}}
+
+/* Assignment and branch comparison */
+#assignModes button{white-space:nowrap;min-width:0;flex:1;padding:9px 5px;font-size:13px}
+#assignModes button[data-mode="takeover"].selected{color:#ffd39e}
+#assignList .assignRow{display:flex;align-items:center;gap:4px}
+#assignList .assignRow:has(:checked){background:#d7fb650b;border-radius:8px}
+#assignList .assignRow label{min-width:0;flex:1}
+#assignList .joinHere{background:#332c46;color:#d9ceff;margin-right:8px;border-radius:7px;padding:5px 9px;font-size:12px}
+#assignList .joinHere:hover{background:#44385c}
+#assignHint{min-height:40px}
+#coord{overflow-wrap:anywhere}
+#branchBar{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#282132;border:1px solid #554467;color:#e3cdfc;border-radius:11px;width:100%;margin-bottom:13px;padding:12px 14px;font-size:13px}
+#branchBar:hover{background:#352941}
+#branchBar span,#branchBar strong{display:flex;gap:9px;min-width:0;align-items:center}
+#branchBar b,#branchBar strong,#branchBar svg{flex-shrink:0}
+#branchBar svg{width:17px;height:17px}
+#branchBar small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#c5b9d1}
+.clip .byline.conflict{color:#ffcb98}
+#forkPanel{gap:15px}
+.forkHeading b,.forkCards b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#forkPanel .plain{color:var(--lav);font-size:13px;flex-shrink:0}
+.forkCards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.forkCards section{display:flex;flex-direction:column;background:#141519;border-radius:13px;border:1px solid var(--edge);overflow:hidden}
+.forkCards section>.row{padding:10px 12px;gap:9px;font-size:14px}
+.forkCards section>.row span{margin-left:auto;color:var(--mid);white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12px}
+.forkCards i{display:grid;place-items:center;border-radius:6px;flex:none;width:24px;height:24px;font-weight:700;color:#19181e;background:var(--lime);font-style:normal}
+.forkCards section+section i{background:var(--lav)}
+.forkCards section>.row .secondary{padding:6px 12px;font-size:12px;min-height:29px;height:31px}
+.forkCards video{width:100%;height:auto;flex:none;aspect-ratio:16/9;background:#080809;object-fit:contain}
+#forkPanel .forkCards p{flex:1 0 auto;min-height:20px;overflow-wrap:anywhere;font-size:12.5px;line-height:1.45;margin:12px 13px 0;max-height:76px;overflow:auto}
+.forkNote span{color:var(--mid)}
+#forkPanel #mergeNote{resize:vertical;min-height:59px;font-size:14px;max-height:130px;margin:6px 0 0}
+#forkHint{font-size:13px;color:var(--mid)}
+.forkFoot{flex-wrap:wrap}
+@media(max-width:680px){#assignModes{display:grid;grid-template-columns:1fr 1fr}.forkCards{grid-template-columns:1fr}.forkHeading{flex-wrap:wrap}#branchBar small{display:none}}

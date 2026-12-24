@@ -18,12 +18,12 @@ def media():
   subprocess.run([db.BIN/'ffmpeg','-hide_banner','-v','error','-y',*ops,'-c:v','libx264','-preset','ultrafast','-threads','2','-pix_fmt','yuv420p','-c:a','aac',d/(name+'.mp4')],check=True)
  (d/'Сломан.mp4').write_bytes(b'broken')
  return d
-def await_jobs(c):
+def await_jobs(c,expected_failure=None):
  limit=time.time()+180
  while time.time()<limit:
   with c.db.tx()as conn:
    if not c.db.one(conn,"SELECT * FROM jobs WHERE state IN ('queued','running')"):
-    bad=c.db.select(conn,"SELECT * FROM jobs WHERE state='failed'");assert not bad,bad
+    bad=c.db.select(conn,"SELECT * FROM jobs WHERE state='failed' AND id IS NOT ?",(expected_failure,));assert not bad,bad
     return
   time.sleep(.075)
  raise RuntimeError('timeout')
@@ -42,7 +42,7 @@ def http_check(ctx,other):
    res=client.getresponse();data=res.read();client.close()
    return res,data
   try:
-   page=get('/')[1];assert b'/projects.js'in page and b'__TOKEN__' not in page and b'0.1.0' in page and b'__APP_VERSION__' not in page
+   page=get('/')[1];assert b'/projects.js'in page and b'__TOKEN__' not in page and server.VERSION.encode() in page and b'__APP_VERSION__' not in page
    for path in ('/projects.js','/app.js','/team.js','/team.css','/font.ttf','/icon.svg','/app.css'):assert get(path)[0].status==200
    q='?project='+ctx.key
    res,body=get('/api/state'+q);state=json.loads(body)
@@ -177,6 +177,9 @@ def run():
  http_check(ctx,other)
  from test_team import test_team
  test_team(create(),CASE/'Диск',await_jobs)
+ from test_branches import test_branches,test_races
+ test_branches(create(),CASE/'Общие ветки',await_jobs)
+ test_races(create(),CASE/'Параллельные запросы',await_jobs)
  print('OK — parallel edits, approval, final, reopen and isolated projects',flush=True)
 if __name__=='__main__':
  try:run()

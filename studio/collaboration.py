@@ -14,6 +14,7 @@ import driveio as io
 import providers
 import batches
 import ownership
+import branches
 from reviewdb import Conflict, require, load, atomic_json, now, enc, sha
 
 FORMAT = 'montazhnaya/1'
@@ -139,7 +140,7 @@ def packet(db, config, cache, covers=False):
             job = db.one(c,"SELECT state,kind,provider FROM jobs WHERE n=? AND state IN ('running','queued') ORDER BY state DESC,id LIMIT 1",(n,))
             active[n] = (v, p['approved']==p['latest'],job,p['provider'] or db.default_provider(c))
         ownership.read_owners(db,c,public)
-        rows = db.select(c,"""SELECT x.n,x.lane,x.at,x.until,x.text,x.nonce,x.state,x.author,x.stamp,x.whole,v.v,v.sha,f.v AS done
+        rows = db.select(c,"""SELECT x.n,x.lane,x.at,x.until,x.text,x.nonce,x.state,x.author,x.stamp,x.whole,v.v,v.sha,f.v AS done,f.sha AS done_sha
               FROM notes x JOIN versions v ON v.id=x.version LEFT JOIN versions f ON f.id=x.resolved
               WHERE x.nonce IS NOT NULL AND (x.author IS NOT NULL OR (x.id>? AND x.state IN ('sent','done')))
               ORDER BY x.id DESC LIMIT 3000""",(config['since'],))
@@ -213,8 +214,8 @@ def receive(db,config,doc,filename):
         new=[]
         current=True
         for row in doc['notes']:
-            v=db.one(c,'SELECT * FROM versions WHERE n=? AND v=? AND sha=?',
-                     (n,valid_int(row['v'],999999,1),row['sha']))
+            v=db.one(c,'SELECT * FROM versions WHERE n=? AND sha=? ORDER BY v=? DESC LIMIT 1',
+                     (n,row['sha'],valid_int(row['v'],999999,1)))
             require(v,'Не удалось сопоставить замечание с версией. Нужна проверка на основном Mac.')
             lane,at,end,text,nonce=note_fields(row,v)
             current = current and v['id']==p['latest']
@@ -304,6 +305,30 @@ def mirror_version(db,c,pub):
     return vid
 
 
+def receive_stream(db,c,pub):
+    """The host can change the approval boundary, never replace local work by number."""
+    n=pub['n']
+    seed=pub.get('stream')
+    old=branches.stream(c,n)
+    if not seed:
+        return bool(old)
+    if old and old['root']==seed['root']:
+        require(json.loads(old['seed'])==seed,'Изменилось начало ветки.')
+        return True
+    v=verify_media(pub['version'])
+    base=db.one(c,'SELECT * FROM versions WHERE n=? AND sha=?',(n,seed['sha']))
+    if not base:
+        require(v['film']['sha']==seed['sha'],'Не хватает исходной версии ветки.')
+        number=max(v['v'],1+c.execute('SELECT COALESCE(MAX(v),0) FROM versions WHERE n=?',(n,)).fetchone()[0])
+        vid=mirror_version(db,c,dict(n=n,version=dict(v,v=number)))
+    else:
+        vid=base['id']
+    approved=vid if pub['accepted'] is True else None
+    c.execute("UPDATE parts SET latest=?,approved=?,stage='',touched=? WHERE n=?",(vid,approved,now(),n))
+    branches.reset(c,n,seed)
+    return True
+
+
 def apply_state(db,config,doc):
     verify_doc(doc)
     require(doc['id']==config['id'] and len(doc['parts'])==len(db.sequence()),
@@ -321,6 +346,8 @@ def apply_state(db,config,doc):
             awaiting=local_owner and db.one(c,"SELECT id FROM requests WHERE kind='art' AND state IN ('new','sent')")
             if not awaiting:
                 c.execute('UPDATE parts SET cover=? WHERE n=?',(cover,n))
+            if receive_stream(db,c,pub):
+                continue
             p=db.get(c,n)
             vid=mirror_version(db,c,pub)
             if p['latest']:
@@ -333,13 +360,14 @@ def apply_state(db,config,doc):
                           (vid,approved,now(),n))
         for r in doc['notes']:
             n=valid_int(r['n'],499)
-            v=db.one(c,'SELECT * FROM versions WHERE n=? AND v=? AND sha=?',(n,r['v'],r['sha']))
+            v=db.one(c,'SELECT * FROM versions WHERE n=? AND sha=? ORDER BY v=? DESC LIMIT 1',(n,r['sha'],r['v']))
             if not v:
                 continue
             lane,at,end,text,nonce=note_fields(r,v)
             state={'removed':'removed','draft':'received','done':'done','sent':'sent'}.get(r['state'])
             require(state,'Неверный статус правки.')
-            done=db.one(c,'SELECT id FROM versions WHERE n=? AND v=?',(n,r.get('done')))
+            done=(db.one(c,'SELECT id FROM versions WHERE n=? AND sha=?',(n,r['done_sha'])) if r.get('done_sha') else
+                  db.one(c,'SELECT id FROM versions WHERE n=? AND v=?',(n,r.get('done'))))
             src=db.source_for(v,lane,at) if doc['generic'] or n else None
             c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(nonce) DO UPDATE SET
@@ -465,6 +493,7 @@ class Sync:
             remote.prepare()
         if not first:
             rows=remote.listing('Сессии')
+            rows=branches.exchange(self,remote,rows) or rows
             ownership.inbound(self,remote,rows)
             with db.tx() as c:
                 known={r[0] for r in c.execute('SELECT name FROM received')}
@@ -479,6 +508,8 @@ class Sync:
                         self.ctx.jobs.kick()
                 except (KeyError,ValueError,TypeError,Conflict,db.Conflict):
                     self.issue='Есть замечание без подходящей версии. Остальные части продолжают синхронизацию.'
+        if not first and not self.issue:
+            branches.close_requested(self)
         doc,files=packet(db,self.cfg,self.cache,covers=first)
         for i,(meta,path) in enumerate(files):
             if self.cfg['paused']:
@@ -503,8 +534,6 @@ class Sync:
 
     def pull(self,remote):
         db=self.db
-        ownership.send(self,remote)
-        send_pending(db,remote)
         rows=remote.listing('Сессии')
         last=self.state.get('counter',0)
         heads=sorted((int(m[1]),m[2],name) for name in rows if (m:=HEAD.fullmatch(name))
@@ -519,6 +548,10 @@ class Sync:
                 self.persist()
         elif last==0 and not self.state.get('readyParts'):
             self.state['readyParts']={str(p['n']):p['version']['v'] for p in load(db.DATA/'peer-state.json')['parts']}
+
+        branches.exchange(self,remote,rows)
+        ownership.send(self,remote)
+        send_pending(db,remote)
 
     def media(self,version,lane):
         if not self.peer or lane=='poster':
@@ -546,6 +579,8 @@ class Sync:
     def adjust(self,body):
         if 'name' in body:
             self.cfg['name']=author(body['name'])
+            with self.db.tx(True) as c:
+                c.execute("INSERT OR REPLACE INTO preferences VALUES('actor',?)",(self.cfg['name'],))
         if 'pause' in body:
             self.cfg['paused']=body['pause'] is True
         atomic_json(self.db.DATA/SETTINGS,self.cfg)

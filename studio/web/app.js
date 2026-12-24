@@ -71,13 +71,13 @@ function header(){
  $('clipcount').textContent=data.parts.length;
  $('watch').hidden=!data.final;
 }
-const filters={all:'Все фрагменты',my:'Мои части',free:'Свободны',ready:'На проверке',working:'В работе',notes:'С правками',approved:'Утверждено',draft:'Черновики'};
-function inFilter(p,key){return key==='all'||(key==='my'&&p.owner?.mine)||(key==='free'&&p.owner&&!p.owner.held&&!p.owner.pending&&!p.approved)||(key==='notes'&&(p.drafts+p.sent>0))||(key==='working'&&['working','queued'].includes(p.state))||key===p.state}
+const filters={all:'Все фрагменты',my:'Мои части',free:'Свободны',conflicts:'Конфликты',ready:'На проверке',working:'В работе',notes:'С правками',approved:'Утверждено',draft:'Черновики'};
+function inFilter(p,key){return key==='all'||(key==='conflicts'&&!!p.fork)||(key==='my'&&p.owner?.mine)||(key==='free'&&p.owner&&!p.owner.held&&!p.owner.pending&&!p.approved)||(key==='notes'&&(p.drafts+p.sent>0))||(key==='working'&&['working','queued'].includes(p.state))||key===p.state}
 function showLists(){
  let list=ordered().filter(p=>inFilter(p,filter));
  $('clips').innerHTML=list.map((p,i)=>{let u=lastV(p),tag=team(p.n);let heading=tag&&(!i||team(list[i-1].n)!==tag)?'<div class="teamgroup"><i></i>'+esc(tag)+'</div>':!tag&&i&&team(list[i-1].n)?'<div class="teamline"></div>':'';return heading+'<button class="clip '+(p.n===n?'current':'')+'" data-n="'+p.n+'" title="'+esc(p.title)+'"><span class="thumb">'+(u?'<img alt="" loading="lazy" src="'+route('/media/'+u.id+'/poster?cover='+(p.cover||'auto'))+'"><em>'+tc(u.frames)+'</em>':'')+'</span><span class="text"><b><strong>'+number(p.n)+'</strong>'+esc(p.title)+'</b>'+stateLabel(p)+labelOwner(p)+'</span></button>'}).join('')||'<div class="emptylist">Здесь пока нет фрагментов</div>';
  document.querySelector('.sidebar-head .count').textContent=list.length;
- $('filters').innerHTML=Object.entries(filters).filter(([id])=>data.cloud||!['my','free'].includes(id)).map(([id,k])=>'<button data-filter="'+id+'" class="'+(id===filter?'sel':'')+'">'+esc(k)+'<span></span>'+data.parts.filter(p=>inFilter(p,id)).length+'</button>').join('');
+ $('filters').innerHTML=Object.entries(filters).filter(([id])=>data.cloud||!['my','free','conflicts'].includes(id)).map(([id,k])=>'<button data-filter="'+id+'" class="'+(id===filter?'sel':'')+'">'+esc(k)+'<span></span>'+data.parts.filter(p=>inFilter(p,id)).length+'</button>').join('');
  $('filter').classList.toggle('on',filter!=='all');
  if(scrollToCurrent){document.querySelector('.clip.current')?.scrollIntoView({block:'nearest'});scrollToCurrent=false}
 }
@@ -104,13 +104,14 @@ function renderPart(){
  $('eyebrow').textContent=(n===0&&!data.generic?'Начало выпуска':n===17&&!data.generic?'Концовка выпуска':(data.generic?'Фрагмент ':'Презентация ')+number(n)+(team(n)?'  ·  '+team(n):''));
  $('title').textContent=part.title;
  $('version').innerHTML=esc(version.label)+icon('chev');
- $('history').innerHTML=part.versions.map(x=>'<button class="'+(x.id===version.id?'sel':'')+'" data-vid="'+x.id+'"><span>'+esc(x.label)+(x.id===part.latest?' · текущая':'')+'<small>'+tc(x.frames)+' · '+esc(prose(x.summary).slice(0,120))+'</small></span>'+(x.id===version.id?icon('check'):'')+'</button>').join('');
+ renderFork();
+ $('history').innerHTML=part.versions.map(x=>'<button class="'+(x.id===version.id?'sel':'')+'" data-vid="'+x.id+'"><span>'+esc(x.label)+(x.by?' · '+esc(x.by):'')+(x.merged?' · слияние':'')+(x.id===part.latest?' · текущая':'')+'<small>'+tc(x.frames)+' · '+esc(prose(x.summary).slice(0,120))+'</small></span>'+(x.id===version.id?icon('check'):'')+'</button>').join('');
  $('history').onclick=e=>{let x=e.target.closest('button');if(x)openPart(n,+x.dataset.vid)};
  let ok=!!part.approved,busy=part.busy||part.jobs.length>0;
  $('accept').innerHTML=ok?icon('ok')+'Принято':icon('check')+'Утвердить';$('accept').classList.toggle('ok',ok);
  $('accept').hidden=isPeer();
  $('accept').disabled=blockedForReview(part)||!latest()||(ok&&busy)||(!ok&&(busy||!version.v||part.sent>0||part.drafts>0));
- $('accept').title=blockedForReview(part)?'Сначала дождись передачи от соавтора':ok?(busy?'Публикую утверждённую версию':'Вернуть на доработку'):part.drafts?'Сначала отправь замечания':busy?'Фрагмент ещё в работе':!version.v?'Сначала подготовим версию':'Утвердить эту версию';
+ $('accept').title=part.fork?'Сначала сравни и объедини версии':part.owner?.waiting?'Дождись передачи версии на Диск':blockedForReview(part)?'Освободи или перехвати часть перед утверждением':ok?(busy?'Публикую утверждённую версию':'Вернуть на доработку'):part.drafts?'Сначала отправь замечания':busy?'Фрагмент ещё в работе':!version.v?'Сначала подготовим версию':'Утвердить эту версию';
  $('oldver').hidden=latest();$('oldver').innerHTML='<button id="latest">Текущая версия · '+esc(lastV(part)?.label)+' '+icon('right')+'</button>';$('latest').onclick=()=>openPart(n);
  let info=part.jobs.find(j=>j.state==='running')?.detail||part.stage||part.error?.detail;
  $('info').innerHTML='<span class="chip">'+icon(ok?'ok':busy?'busy':'stack')+'</span><div><h3>'+(latest()?(ok?'Утверждено · '+esc(version.label):busy?'Сессия '+number(n)+' работает':part.error?'Нужна проверка':version.v?'Что изменилось':'Предварительный монтаж'):'История · '+esc(version.label))+'</h3><p>'+esc(prose((latest()&&info)||version.summary))+'</p></div>';
@@ -274,7 +275,7 @@ function renderNotes(){
   if(j)box+='<button class="linkbtn" id="cancelJob">'+icon('undo')+'Вернуть из очереди</button>';
   if(!latest())box+='<p>Для отправки открой последнюю версию. Таймкоды этой версии сохранятся.</p>';
   box+='<button id="submit" class="send" '+(!open||!latest()?'disabled':'')+'>'+icon('send')+'Отправить на правку'+(open?' · '+open:'')+'</button>';
-  if(open&&latest()&&!isPeer()&&open===part.drafts)box+='<button id="submitApprove" class="linkbtn">'+icon('check')+'Исправить и утвердить</button>';
+  if(open&&latest()&&!isPeer()&&!blockedForReview(part)&&open===part.drafts)box+='<button id="submitApprove" class="linkbtn">'+icon('check')+'Исправить и утвердить</button>';
   else if(!sent)box+='<p>Собери замечания за просмотр и отправь их вместе.</p>';
  }
  $('outbox').innerHTML=box;
@@ -305,7 +306,7 @@ function send(approve){
  if($('note').value.trim()){toast('Сохрани набранный комментарий перед отправкой');return}
  if(!mine(part))return;
  let text='<p><b>'+number(n)+' · '+esc(part.title)+'</b></p><p>Твоих замечаний — '+personalCount(part)+'. Сессия '+esc(engineName(part))+' возьмёт их в работу, когда завершит текущий монтаж. Можно сразу смотреть другой фрагмент.</p>';
- if(approve)text+='<p>После выполнения этих правок версия будет утверждена без повторного просмотра. Если добавишь новые замечания, согласование останется открытым.</p>';
+ if(approve)text+='<p>После выполнения этих правок версия будет утверждена без повторного просмотра. Если появятся новые замечания или параллельная версия, монтаж останется на проверке.</p>';
  confirmAction(approve?'Исправить и утвердить?':'Передать замечания?',text,approve?'Исправить и утвердить':'Отправить',()=>post('submit',{approve},'Замечания переданы в сессию '+number(n),()=>setTab(true)))
 }
 function reopen(){confirmAction('Вернуть на доработку?','<p>Предыдущий финал останется в истории. Для общей сборки понадобится новое утверждение.</p>','Вернуть',()=>post('reopen',{},'Фрагмент открыт для правок',()=>setTab(false)))}

@@ -6,73 +6,97 @@ const engineKey=p=>p?.provider||data?.provider||'codex';
 const engineName=(p,current=false)=>engines[current?(p?.jobs.find(j=>j.kind==='edit')?.provider||engineKey(p)):engineKey(p)]||'Сессия';
 const noteLabel=(z,done)=>({draft:z.author?'От соавтора':'Сохранено',sending:'На этом Mac',delivered:'На Диске',received:'Передано команде',sent:'В работе',done:done?'Учтено · '+esc(done):'Учтено'})[z.state]||'';
 const mine=p=>!data?.cloud||!!p?.owner?.mine&&!p.owner.pending;
-const who=p=>p?.owner?.mine?'Моя часть':p?.owner?.name||'Свободно';
-const blockedForReview=p=>!!p?.owner&&(p.owner.pending||p.owner.held&&!p.owner.mine);
+const who=p=>p?.owner?.people?.length>1?p.owner.name:p?.owner?.mine?'Моя часть':p?.owner?.name||'Свободно';
+const blockedForReview=p=>!!p?.owner&&!!(p.fork||p.owner.pending||p.owner.waiting||p.owner.loading||p.owner.people?.length>1||p.owner.held&&!p.owner.mine);
 function labelOwner(p){
  if(!p?.owner||p.approved)return '';
  const o=p.owner;
- const msg=o.pending?'Ждём подтверждения':o.waiting?'Версия на этом Mac':o.mine?'У меня':o.held?'Участник · '+o.name:'';
- return msg?'<span class="byline '+(o.mine?'mine':'')+'">'+esc(msg)+'</span>':''
+ const live=o.activity?.length?'В работе · '+o.activity.map(a=>a.name).join(', '):'';
+ const msg=p.fork?'Конфликт · '+p.fork.heads.length+' '+(p.fork.heads.length<5?'версии':'версий'):o.pending?'Сверяю с Диском…':o.waiting?'Версия на этом Mac':o.loading?'Получаю ветку…':live|| (o.people?.length>1?o.name:o.mine?'У меня':o.held?o.name:'');
+ return msg?'<span class="byline '+(p.fork?'conflict':o.mine?'mine':'')+'">'+esc(msg)+'</span>':''
 }
+const actions={
+ claim:['Взять в работу','Свободные части закрепятся за тобой после записи на Диск. Монтируй на своём Mac, даже когда компьютер автора выключен.','Все свободные','Взять в работу'],
+ join:['Работать вместе','Подключись к занятой части. Каждый монтирует у себя. Если версии разойдутся, их можно будет сравнить и объединить.','Все доступные','Подключиться'],
+ takeover:['Перехватить','Ты продолжишь монтаж один. У прежних участников сохранятся черновики. Если монтаж уже идёт, его результат появится отдельной версией.','','Перехватить'],
+ release:['Освободить','Ты выйдешь из работы над выбранными частями. Остальные участники смогут продолжить монтаж. Версии останутся в истории.','Все мои','Освободить']
+};
 const availableFor=(p,mode)=>{
- let o=p.owner;
- return !!o&&!!p.latest&&!o.pending&&!p.busy&&!p.jobs.length&&
-  (mode==='claim'?!p.approved&&!o.held:o.mine&&!o.waiting)
+ const o=p?.owner;
+ if(!o||o.legacy||!p.latest||o.pending||p.busy||p.approved)return false;
+ if(mode==='release')return o.mine&&!o.waiting&&!p.jobs.some(j=>j.id);
+ if(mode==='join')return o.held&&!o.mine;
+ if(mode==='takeover')return o.held&&(!o.mine||o.people?.length>1);
+ return !o.held
 };
 function ownerTools(){
  const a=$('chooseParts'),b=$('partOwner'),d=data?.cloud;
  a.hidden=b.hidden=!d||!part;
  if(!d||!part)return;
  const count=data.parts.filter(p=>p.owner?.mine).length;
- a.querySelector('span').textContent=count?'Мои части · '+count:'Взять части в работу';
+ a.querySelector('span').textContent=count?'Мои части · '+count:'Распределение частей';
  const o=part.owner;
  b.hidden=!!part.approved||!o;
  if(b.hidden)return;
  b.classList.toggle('mine',o.mine);
  b.classList.toggle('locked',o.held&&!o.mine);
- let mode=o.mine?'release':'claim';
- b.textContent=o.pending?(o.mine?'Передаю…':'Запрос отправлен'):o.waiting?'Передаю версию…':o.mine?'Моя часть':o.held?o.name:'Взять в работу';
- b.disabled=!availableFor(part,mode);
- b.title=o.info|| (o.pending?'Ожидаем подтверждения от основного Mac':o.waiting?'Дожидаюсь передачи новой версии':o.mine?'Освободить часть':o.held?'Монтирует '+o.name:'Взять только этот фрагмент на свой Mac');
+ const mode=o.mine?'release':o.held?'join':'claim';
+ b.textContent=o.legacy?'Обновляю…':o.pending?'Синхронизация…':o.waiting?'Передаю версию…':o.people?.length>1?'Вместе · '+o.people.length:o.mine?'Моя часть':o.held?o.name:'Взять в работу';
+ b.disabled=o.legacy||o.pending||pinnedWhileBusy(part);
+ b.title=o.info||(o.pending?'Сверяю выбор с Диском':o.people?.length>1?o.name:o.mine?'Освободить часть':o.held?'Подключиться или перехватить · '+o.name:'Взять только этот фрагмент на свой Mac');
  b.onclick=()=>ownershipPanel(mode,true);
 }
+function pinnedWhileBusy(p){return p.busy&&!p.owner?.held}
 function ownershipPanel(mode='claim',single=false){
  if(!part||!data?.cloud||!pauseForTools())return;
  const initial=ordered(),chosen=new Set();
  const read=t=>initial.find(p=>p.n===t);
  function reset(){
   chosen.clear();
-  if(availableFor(read(n),mode))chosen.add(n)
+  if(availableFor(read(n),mode)&&mode!=='takeover')chosen.add(n)
  }
  reset();
- panel('Распределение частей','<div class="teamform assignPanel"><div class="switch teamseg" id="assignModes"><button data-mode="claim">Взять в работу</button><button data-mode="release">Освободить</button></div>'+
+ panel('Распределение частей','<div class="teamform assignPanel"><div class="switch teamseg" id="assignModes">'+
+ Object.entries(actions).map(([m,t])=>'<button data-mode="'+m+'">'+t[0]+'</button>').join('')+'</div>'+
  '<p id="assignHint"></p><div class="row"><b id="assignCount"></b><div class="grow"></div><button id="assignOne" class="plain">Текущая</button><button id="assignAll" class="plain">Все свободные</button></div>'+
  '<div id="assignList"></div><p id="assignError" class="warn" hidden></p>'+
  '<div class="row"><span class="hint" id="coord"></span><div class="grow"></div><button class="primary" id="takeParts"></button></div></div>','wide');
  const confirm=$('takeParts'),list=$('assignList');
  function render(){
-  const taking=mode==='claim';
+  const item=actions[mode];
   const can=initial.filter(p=>availableFor(p,mode));
-  for(let b of $('assignModes').children)b.classList.toggle('selected',b.dataset.mode===mode);
-  const s=data.cloud;
-  $('assignHint').textContent=taking?'Монтаж выбранных частей пойдёт только на этом Mac. Остальные смогут смотреть и оставлять замечания.':'Завершённые версии останутся в проекте. Сразу после отправки этот Mac прекратит монтаж этих частей. Другая студия сможет забрать их после синхронизации.';
-  $('coord').textContent=isPeer()?'Выбор подтвердит основной Mac, когда он в сети.':'Этот Mac подтверждает распределение частей.';
+  for(const b of $('assignModes').children){
+   b.classList.toggle('selected',b.dataset.mode===mode);
+   b.setAttribute('aria-pressed',String(b.dataset.mode===mode))
+  }
+  $('assignHint').textContent=item[1];
+  const warning=data.cloud.paused?'Возобнови синхронизацию в меню «Диск».':initial.some(p=>p.owner?.legacy)?'Жду обновления общего проекта до 0.1.1.':'';
+  const names=[...new Set(initial.filter(p=>chosen.has(p.n)).map(p=>p.owner.name))].join(', ');
+  $('coord').textContent=warning||(mode==='takeover'?(names?'Монтаж · '+names:'Отметь части, которые хочешь забрать.'):mode==='join'?'Слияние доступно всем участникам части.':'Подтверждение автора не требуется.');
   $('assignCount').textContent='Выбрано '+chosen.size+' из '+can.length;
   $('assignOne').disabled=!availableFor(read(n),mode);
+  $('assignAll').hidden=!item[2];
   $('assignAll').disabled=!can.length;
-  $('assignAll').textContent=chosen.size&&chosen.size===can.length?'Снять выбор':taking?'Все свободные':'Все мои';
-  confirm.textContent=(taking?'Взять в работу':'Освободить')+(chosen.size?' · '+chosen.size:'');
-  confirm.disabled=!chosen.size||pending;
+  $('assignAll').textContent=chosen.size&&chosen.size===can.length?'Снять выбор':item[2];
+  confirm.textContent=item[3]+(chosen.size?' · '+chosen.size:'');
+  confirm.disabled=!chosen.size||pending||!!warning;
   const scroll=list.scrollTop;
   list.innerHTML=initial.map(p=>{
     const o=p.owner||{};
-    const state=o.pending?'На подтверждении':p.approved?'Утверждено':o.waiting?'Передаётся':p.jobs.length?'В работе · '+who(p):who(p);
-    return '<label class="batchPick"><input type="checkbox" data-number="'+p.n+'" '+(chosen.has(p.n)?'checked':'')+' '+(availableFor(p,mode)?'':'disabled')+'><span>'+number(p.n)+'</span><strong>'+esc(p.title)+'</strong><em class="'+(o.mine?'mine':'')+'">'+esc(state)+'</em></label>'
+    const state=o.pending?'Синхронизация…':p.approved?'Утверждено':o.waiting?'Передаётся':p.fork?'Конфликт · '+who(p):o.activity?.length?'В работе · '+who(p):who(p);
+    const enabled=availableFor(p,mode);
+    const options=mode==='claim'&&availableFor(p,'join')?'<button class="joinHere" data-join="'+p.n+'">Вместе</button>':'';
+    return '<div class="assignRow"><label class="batchPick"><input type="checkbox" data-number="'+p.n+'" '+(chosen.has(p.n)?'checked':'')+' '+(enabled?'':'disabled')+'><span>'+number(p.n)+'</span><strong>'+esc(p.title)+'</strong><em class="'+(o.mine?'mine':'')+'">'+esc(state)+'</em></label>'+options+'</div>'
   }).join('');
   list.scrollTop=scroll
  }
+ list.onclick=e=>{
+  const b=e.target.closest('[data-join]');
+  if(!b)return;
+  mode='join';chosen.clear();chosen.add(+b.dataset.join);render()
+ };
  list.onchange=e=>{const i=+e.target.dataset.number;e.target.checked?chosen.add(i):chosen.delete(i);render()};
- $('assignOne').onclick=()=>{reset();render()};
+ $('assignOne').onclick=()=>{chosen.clear();if(availableFor(read(n),mode))chosen.add(n);render()};
  $('assignAll').onclick=()=>{
   const can=initial.filter(p=>availableFor(p,mode));const fill=chosen.size<can.length;
   chosen.clear();if(fill)for(const p of can)chosen.add(p.n);render()
@@ -80,9 +104,9 @@ function ownershipPanel(mode='claim',single=false){
  $('assignModes').onclick=e=>{let b=e.target.closest('button');if(!b)return;mode=b.dataset.mode;reset();render()};
  confirm.onclick=async()=>{
   if(pending||!chosen.size)return;
-  const targets=initial.filter(p=>chosen.has(p.n)).map(p=>({n:p.n,version:p.latest,epoch:p.owner.epoch}));
+  const targets=initial.filter(p=>chosen.has(p.n)).map(p=>({n:p.n,version:p.latest,epoch:p.owner.epoch,root:p.owner.root,head:p.owner.head,roster:p.owner.roster}));
   confirm.disabled=true;
-  const ok=await post('assignment',{mode,targets},isPeer()?'Запрос сохранён. Ждём основной Mac.':mode==='claim'?'На этом Mac · '+targets.length:'Освобождено · '+targets.length);
+  const ok=await post('assignment',{mode,targets},'Синхронизирую выбор с Диском · '+targets.length);
   if($('takeParts')!==confirm)return;
   if(ok){closeModal();filter='all';showLists()}
   else{warn('assignError',$('toast').textContent);render()}
@@ -95,7 +119,7 @@ function observerActions(p){
  const o=p.owner;
  const count=p.notes.filter(x=>x.state==='draft'&&!x.author).length;
  const pending=p.notes.some(x=>x.state==='sending'),sent=p.notes.some(x=>x.state==='delivered');
- let status=o?.pending?'Ждём подтверждения распределения.':o?.held?'Монтирует '+o.name+'. Здесь можно передать замечания.':'Часть свободна. Возьми её в работу для монтажа на этом Mac.';
+ let status=o?.pending?'Сверяю состав с Диском.':o?.held?'Монтаж · '+o.name+'. Нажми на кнопку рядом с версией, чтобы подключиться или перехватить часть.':'Часть свободна. Возьми её в работу для монтажа на этом Mac.';
  if(pending)status='Замечания сохранены до подключения Диска.';
  else if(sent)status='Замечания уже на Диске.';
  if(o?.info)status=o.info;
@@ -270,13 +294,13 @@ function openCloud(mode){
  let chooser=existing?'<div class="switch teamseg"><button id="doJoin" class="'+(newJoin?'selected':'')+'">Подключиться</button><button id="doHost" class="'+(creating?'selected':'')+'">Создать общий проект</button></div>':'';
  let address=settings?
   '<div id="cloudState" class="statusBox"></div>'+(attached.link?'<div class="row linkBox"><input id="cloudUrl" readonly aria-label="Ссылка на проект" value="'+esc(attached.link)+'"><button class="secondary" id="copyLink">Копировать</button></div>':'<p>Папка в Finder. За передачу в облако отвечает клиент Диска.</p>'):
-  '<p>'+(creating?'Выбери пустую папку. Туда попадут текущие монтажи, версии с исходниками, отправленные правки и обложки. Этот Mac будет распределять части и собирать выпуск. Каждый монтирует выбранные части у себя.':'Вставь ссылку на папку проекта с файлом «Монтажная.json». Видео загружаются по мере просмотра. Для отправки правок нужны права редактора.')+'</p>'+
+  '<p>'+(creating?'Выбери пустую папку. Туда попадут текущие монтажи, версии с исходниками, отправленные правки и обложки. Команда берёт части самостоятельно. Каждый монтирует у себя. Ты утверждаешь версии и собираешь выпуск.':'Вставь ссылку на папку проекта с файлом «Монтажная.json». Видео загружаются по мере просмотра. Для отправки правок нужны права редактора.')+'</p>'+
   '<label>Папка проекта<input id="driveAddress" autocomplete="off" placeholder="https://drive.google.com/drive/folders/…"></label>'+
   (native?'<button id="locateDrive" class="plain">'+icon('folder')+' Выбрать папку Диска в Finder</button>':'');
  panel(title,'<div class="teamform" id="cloudDialog">'+chooser+address+
   '<label>Имя рядом с правками<input spellcheck="false" id="myName" maxlength="48" placeholder="Например, Рома" value="'+esc(name)+'"></label>'+
   '<div id="authBox" '+(settings&&!attached.link?'hidden':'')+'><div class="row"><span id="authHint">Проверяю Google…</span><div class="grow"></div><button id="loginDrive" class="secondary" hidden>Войти в Google</button></div><p id="authHelp" class="hint" hidden></p></div>'+
-  (settings?'<p class="hint">В «Моих частях» можно взять и освободить фрагменты. Монтаж выполняет только Mac, за которым закреплена часть. Для нового выбора нужен основной Mac в сети.</p>':'')+
+  (settings?'<p class="hint">Любой редактор может взять часть, подключиться к другому монтажёру или перехватить работу. Если получатся две версии, открой «Сравнить» и выбери, как их объединить.</p>':'')+
   '<p id="cloudError" class="warn" role="status" hidden></p><div class="row cloudActions">'+(settings?'<button id="pauseCloud" class="plain">'+(attached.paused?'Продолжить':'Пауза')+'</button><button id="anotherCloud" class="plain">Другой проект</button>':'')+
   '<div class="grow"></div><button class="primary" id="connectDrive">'+(settings?'Синхронизировать':creating?'Создать на Диске':'Открыть проект')+'</button></div></div>');
  const box=$('cloudDialog'),current=()=>$('dialog').open&&$('cloudDialog')===box;
@@ -431,3 +455,88 @@ window.massEdit=()=>{
  list();edit.focus()
 };
 $('bulk').onclick=massEdit;
+
+// Keep the review player paused while comparing. Only one version is audible.
+function renderFork(){
+ const row=$('branchBar'),fork=part?.fork;
+ row.hidden=!fork;
+ if(!fork)return;
+ const working=part.jobs.some(j=>j.kind==='resolve');
+ row.innerHTML='<span>'+icon('stack')+'<b>'+(working?'Объединяю версии':'Конфликт версий')+'</b><small>'+esc(fork.heads.map(x=>x.by).join(' · '))+'</small></span><strong>Сравнить '+icon('right')+'</strong>';
+ row.onclick=()=>compareFork()
+}
+function cleanupFork(){
+ for(let item of document.querySelectorAll('#forkPanel video')){
+  item.pause();item.removeAttribute('src');item.load()
+ }
+}
+$('dialog').addEventListener('close',cleanupFork);
+function compareFork(){
+ if(!part?.fork||!pauseForTools())return;
+ const initial=part, fork=initial.fork, ids=fork.heads.map(x=>x.id), [first]=fork.heads;
+ const local=mine(initial), waiting=initial.jobs.some(j=>j.id)||initial.owner?.loading||initial.busy;
+ const can=local&&!waiting;
+ const prefs=fork.heads.length>2?'<label class="forkSelect">С какой версией сравнить<select id="chooseSide">'+fork.heads.slice(1).map((x,i)=>'<option value="'+(i+1)+'">'+esc(x.by+' · '+x.label+' · '+tc(x.frames,true))+'</option>').join('')+'</select></label>':'';
+ panel('Конфликт версий','<div class="teamform" id="forkPanel">'+
+  '<div class="row forkHeading"><b>'+number(initial.n)+' · '+esc(initial.title)+'</b><div class="grow"></div><button id="openAncestor" class="plain"></button></div>'+prefs+
+  '<div class="forkCards" id="sides"></div>'+
+  (can?'<label class="forkNote">Что сохранить при слиянии <span>· необязательно</span><textarea rows="2" id="mergeNote" maxlength="3000" placeholder="Например, оставь начало из А и реакцию в конце из Б"></textarea></label>':'')+
+  '<p id="forkHint"></p><p id="forkError" class="warn" role="status" hidden></p>'+
+  '<div class="row forkFoot"><span class="hint">Обе версии останутся в истории.</span><div class="grow"></div>'+
+  (local?'<button class="primary" id="mergeBranches" '+(waiting?'disabled':'')+'></button>':'<button class="primary" id="joinFork">'+(initial.owner.held?'Работать вместе':'Взять в работу')+'</button>')+
+  '</div></div>','wide');
+ let other=fork.heads[1];
+ const root=$('forkPanel'),sides=$('sides'),cta=$('mergeBranches');
+ function card(x,i){
+  const media=route('/media/'+x.vid+'/film');
+  const letter=i?'Б':'А';
+  const when=tc(x.frames,true);
+  return '<section><div class="row"><i>'+letter+'</i><b>'+esc(x.by)+'</b><span>'+esc(x.label)+' · '+when+'</span></div>'+
+   '<video preload="none" playsinline controls src="'+esc(media)+'" poster="'+esc(route('/media/'+x.vid+'/poster'))+'" aria-label="Версия '+letter+'"></video>'+
+   '<p>'+esc(x.delta||prose(x.summary).slice(0,200))+'</p>'+
+   '<div class="row"><button class="plain" data-view="'+i+'">'+(x.point!=null?'К первой правке':'В плеере')+'</button><div class="grow"></div>'+
+   (can?'<button class="secondary" data-keep="'+i+'">Оставить '+letter+'</button>':'')+'</div></section>'
+ }
+ function explain(){
+  const algorithm=other.pair?.automatic&&!$('mergeNote')?.value.trim();
+  const help=!local?'Чтобы объединить версии на своём Mac, подключись к работе над частью.':waiting?'Дождись завершения текущей работы.':algorithm?
+    'Правки совместимы. Монтажная объединит их на этом Mac без вызова провайдера. С уточнением задачу получит агент.':
+    (other.pair?.reason?other.pair.reason+' ':'')+engineName(initial)+' получит копии двух веток и общей версии. Результат появится на проверке.';
+  $('forkHint').textContent=help;
+  if(cta)cta.textContent=waiting?'В работе…':algorithm?'Объединить на Mac':'Объединить агентом'
+ }
+ function draw(){
+  cleanupFork();
+  const base=other.pair?.base||fork.base;
+  $('openAncestor').textContent='Общая версия · '+base.label+' '+tc(base.frames,true);
+  $('openAncestor').onclick=()=>openPart(initial.n,base.vid);
+  sides.innerHTML=card(first,0)+card(other,1);
+  for(const video of sides.querySelectorAll('video')){
+   video.onplay=()=>{for(const other of sides.querySelectorAll('video'))if(other!==video)other.pause()};
+   video.onerror=()=>{if(video.hasAttribute('src'))warn('forkError','Не удалось получить видео. Проверь подключение к Диску.')}
+  }
+  explain()
+ }
+ async function run(pick){
+  if(pending||!can)return;
+  const mode=pick?'pick':'merge',parents=[first.id,other.id];
+  const body={mode,n:initial.n,version:initial.latest,parents,heads:ids,root:initial.owner.root,chosen:pick?.id,instruction:$('mergeNote').value.trim()};
+  const buttons=root.querySelectorAll('button,select');
+  for(const b of buttons)b.disabled=true;
+  const pass=await post('resolve',body,pick?'Выбранная версия сохранена':'Объединяю на этом Mac');
+  if($('forkPanel')!==root)return;
+  if(pass){closeModal();if(pick)openPart(initial.n);else setTab(true)}
+  else{warn('forkError',$('toast').textContent);for(const b of buttons)b.disabled=false}
+ }
+ sides.onclick=e=>{
+  const b=e.target.closest('button');
+  if(!b)return;
+  if(b.dataset.view!=null){const x=+b.dataset.view?other:first;openPart(initial.n,x.vid,'film',x.point||0)}
+  if(b.dataset.keep!=null)run(+b.dataset.keep?other:first)
+ };
+ if($('chooseSide'))$('chooseSide').onchange=e=>{other=fork.heads[+e.target.value];draw()};
+ if($('mergeNote'))$('mergeNote').oninput=explain;
+ if(cta)cta.onclick=()=>run(null);
+ if($('joinFork'))$('joinFork').onclick=()=>{cleanupFork();ownershipPanel(initial.owner.held?'join':'claim',true)};
+ draw()
+}
