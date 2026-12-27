@@ -114,7 +114,9 @@ def revise(db,worker,renderer,j,v,notes,work):
     film=Path(v['path'])
     raw=Path(v['raw']) if v['raw_frames'] else None
     require(db.sha(film)==v['sha'],'Локальная версия отличается от проверенной копии.')
-    auto=simple(v,notes)
+    import intent
+    paired=intent.paired(db,j,notes)
+    auto=None if paired else simple(v,notes)
     if auto:
         plan,summary=auto
     else:
@@ -132,6 +134,9 @@ def revise(db,worker,renderer,j,v,notes,work):
         if db.HAS_PITCH and not db.GENERIC:
             prompt=prompt.replace('"captions":[{"a":0,"b":30,"text":"Точная реплика","placement":"bottom"}]','"captions":[]')
             prompt+='\nПо умолчанию в captions пустой список. Не дублируй уже оформленные шутки. У короткого акцента укажи a, b, text и placement. Для зала и подсказок сверяйся со style.json и с исходником. Не меняй время других реплик ради смены плана. Если нет нужной плитки, укажи это в резюме.'
+        if paired:
+            brief=intent.prepare(db,worker,j,v,notes,work,folder)
+            j=dict(j,_brief=brief)
         summary=worker.execute(j,prompt,cwd=folder)
         file=folder/'plan.json'
         require(file.is_file() and not file.is_symlink() and file.stat().st_size<=1048576,
@@ -177,7 +182,9 @@ def revise(db,worker,renderer,j,v,notes,work):
     while worker.version_path(n,number,'film.mp4').is_file():
         number+=1
     label=f'v{number:02}'
-    vid=db.register(n,number,label,out,summary[:800],pair,ch,job=j['id'],portable_plan=plan,direct=direct.exists())
+    proof=intent.approval(work,j,plan,out) if paired else None
+    vid=db.register(n,number,label,out,summary[:800],pair,ch,job=j['id'],portable_plan=plan,
+                    direct=direct.exists(),checked=proof)
     if pair:
         with db.tx() as c:
             current=db.get(c,n)['latest']==vid

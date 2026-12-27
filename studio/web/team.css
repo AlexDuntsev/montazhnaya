@@ -18,7 +18,7 @@ header .teamtool svg,.bulkButton svg{width:17px;height:17px;stroke:currentColor;
 .bulkButton:hover{background:#292a30}
 #screenmsg{cursor:pointer}
 #sessionhead .sessionEngine{justify-content:space-between;font-size:12px;color:var(--lav);margin:7px 0 0;min-height:26px}
-.sessionEngine .plain{font-size:12px}
+.sessionEngine .plain{font-size:12px;flex-shrink:0}.sessionEngine>span{min-width:0;line-height:1.45;overflow-wrap:anywhere}
 .note .meta b{color:#d5c8f6;font-weight:600;overflow-wrap:anywhere}
 .note.sending,.note.delivered,.note.received{border-color:#574e72}
 .note .meta .sending{color:var(--warn)}

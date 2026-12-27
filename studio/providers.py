@@ -61,14 +61,30 @@ def status():
         return list(pool.map(availability, NAMES))
 
 
-def invocation(key, prompt, cwd, session):
+STUDIO_MODEL='gpt-6.3-astra'
+STUDIO_EFFORT='high'
+
+
+def invocation(key, prompt, cwd, session, *, studio=False, read_only=False, images=()):
     binary = executable(key)
     if not binary:
         raise FileNotFoundError(NAMES[key])
     sid = str(uuid.UUID(session)) if session else None
     if key == 'codex':
-        args = [binary, 'exec', '--skip-git-repo-check', '--json', '-s', 'workspace-write', '-C', str(cwd)]
-        args += ['resume', sid, '-'] if sid else ['--no-subagents', '-']
+        args = [binary, 'exec', '--skip-git-repo-check', '--json', '-s',
+                'read-only' if read_only else 'workspace-write', '-C', str(cwd)]
+        if studio:
+            if not sid:args += ['--web-search','disabled','--no-subagents']
+            if not sid and read_only:
+                args += ['--ephemeral', '--no-read-memories']
+            if sid:
+                args += ['resume']
+            args += ['--model', STUDIO_MODEL, '--effort', STUDIO_EFFORT]
+            for image in images:
+                args += ['-i', str(image)]
+            args += [sid, '-'] if sid else ['-']
+        else:
+            args += ['resume', sid, '-'] if sid else ['--no-subagents', '-']
     elif key == 'claude':
         args = [binary, '-p', '--verbose', '--input-format', 'text', '--output-format', 'stream-json',
                 '--permission-mode', 'acceptEdits', '--disable-slash-commands', '--strict-mcp-config',

@@ -23,7 +23,7 @@ PYLIB = f'python{sys.version_info.major}.{sys.version_info.minor}'
 PYTHON = Path(sys.base_prefix)
 BACKEND = (
     'server.py', 'library.py', 'reviewdb.py', 'slots.py', 'workers.py',
-    'updateguard.py', 'syncstate.py', 'continuity.py', 'local_speech.py', 'accent.py', 'humor.py',
+    'updateguard.py', 'syncstate.py', 'continuity.py', 'intent.py', 'local_speech.py', 'accent.py', 'humor.py',
     'styleguide.py', 'references.py', 'revisions.py',
     'project.py', 'assemble.py', 'providers.py', 'driveio.py', 'collaboration.py', 'batches.py', 'bootstrap.py', 'ownership.py', 'portable.py', 'branches.py', 'reconcile.py', 'parallel.py',
 )
@@ -148,6 +148,7 @@ def test(app: Path, work: Path):
     shutil.copy2(CODE / 'test_branches.py', work)
     shutil.copy2(CODE / 'test_syncstate.py', work)
     shutil.copy2(CODE / 'test_continuity.py', work)
+    shutil.copy2(CODE / 'test_intent.py', work)
     run(rt / 'bin' / 'python3', '-B', '-s', work / 'test_studio.py', '--blank', cwd=work, env=env)
     run('/usr/bin/codesign', '--verify', '--deep', '--strict', app)
 

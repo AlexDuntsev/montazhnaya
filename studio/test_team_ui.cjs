@@ -16,7 +16,7 @@ function editor(legacy=false){
   panel(title,body){get('dialogbody').innerHTML=body;get('dialog').open=true}});
  w.latest=()=>true;
  w.tc=x=>String(x);
- w.eval(fs.readFileSync('studio/web/team.js','utf8')+'\nObject.assign(window,{delivery:{labelOwner,transferStatus},updateTeam:teamHeader,observerActions,noteDispatch,dispatchNote,takeoverRow,bindTakeover,enterEditor,progressCard:typeof progressCard==="function"?progressCard:null});');
+ w.eval(fs.readFileSync('studio/web/team.js','utf8')+'\nObject.assign(window,{delivery:{labelOwner,transferStatus},providerDialog,sessionProvider,updateTeam:teamHeader,observerActions,noteDispatch,dispatchNote,takeoverRow,bindTakeover,enterEditor,progressCard:typeof progressCard==="function"?progressCard:null});');
  w.updateTeam();
  return {w,get,dom};
 }
@@ -458,4 +458,24 @@ test('native updater only offers a real release, blocks unfinished operations an
  assert.deepEqual(requests,['updateStatus','updatePrepare','updateCancel','flushOnQuit']);
  assert.equal(saved.length,8);
  w.native=null;w.studioRelease({version:'0.1.9'});assert.equal(button.hidden,true)
+});
+
+test('owner sees Astra high and optional second opinion only for an active local Codex editor', async t=>{
+ const {w,get,dom}=editor(); t.after(()=>dom.window.close());
+ w.part.owner.mine=true;w.part.sessions=[];w.lastV=()=>null;
+ w.data.provider='codex';w.data.localHumor=true;
+ w.data.editorProfile={model:'gpt-6.3-astra',effort:'high'};
+ w.library=async()=>({providers:[{key:'codex',installed:true,signedIn:true}]});
+ w.providerDialog();await new Promise(r=>setTimeout(r,1));
+ assert.match(get('engines').textContent,/Astra 6.3 · High/);
+ assert.equal(get('advisorSwitch').getAttribute('aria-checked'),'true');
+ assert.match(w.sessionProvider(w.part),/High \+ Opus 5.6/);
+ w.data.localHumor=false;
+ assert.doesNotMatch(w.sessionProvider(w.part),/Opus/);
+ w.part.provider='claude';
+ assert.doesNotMatch(w.sessionProvider(w.part),/Astra/);
+ delete w.data.localHumor;delete w.data.editorProfile;
+ w.providerDialog();await new Promise(r=>setTimeout(r,1));
+ assert.equal(get('advisorSwitch'),null);
+ assert.doesNotMatch(get('engines').textContent,/Astra/);
 });

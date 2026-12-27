@@ -50,7 +50,10 @@ class Context:
  def snapshot(self):
   d=self.db.snapshot()
   import accent,humor
-  if accent.available(self.db):d['localHumor']=humor.enabled(self.db)
+  if accent.available(self.db):
+   import intent
+   d['localHumor']=humor.enabled(self.db)
+   if intent.local(self.db):d['editorProfile']=dict(model=providers.STUDIO_MODEL,effort=providers.STUDIO_EFFORT)
   if self.team:
    d['cloud']=self.team.status()
    if self.peer:collaboration.peer_status(self.db,d)
@@ -69,7 +72,11 @@ class Context:
    if action=='humorAdvisor':
     import accent,humor
     require(accent.available(self.db) and type(body.get('enable')) is bool,'Выбери проект на T9.')
-    self.db.atomic_json(self.db.SUPPORT/'Локальный редактор.json',dict(root=str(self.db.ROOT),humor=humor.MODEL if body['enable'] else ''))
+    f=self.db.SUPPORT/'Локальный редактор.json'
+    previous=load(f) if f.is_file() and not f.is_symlink() else {}
+    if not isinstance(previous,dict) or previous.get('root')!=str(self.db.ROOT):previous={}
+    self.db.atomic_json(f,dict(previous,root=str(self.db.ROOT),humor=humor.MODEL if body['enable'] else '',
+                               studio=bool(body['enable'] or previous.get('studio') or previous.get('humor')==humor.MODEL)))
     return {'enabled':humor.enabled(self.db)}
    if action in ('animate','restoreVersion','returnToWork','accentPass'):
     import revisions

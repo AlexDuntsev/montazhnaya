@@ -299,7 +299,9 @@ async function enterEditor(){
 function sessionProvider(p,job){
  if(job?.revision)return '<div class="sessionEngine"><span>'+(job.revision==='animate'?'Вставка анимации':'Восстановление версии')+' · На Mac</span></div>';
  const delivery=transferStatus(p);
- return '<div class="sessionEngine"><span>'+esc(engineName(p,true))+(data.cloud?' · '+esc(delivery?.text||'Сверяю версию'):' · На Mac')+'</span>'+
+ const label=mine(p)&&engineName(p,true)==='Codex'&&data.editorProfile?.model==='gpt-6.3-astra'?
+  'Astra 6.3 · High'+(data.localHumor?' + Opus 5.6':''):engineName(p,true);
+ return '<div class="sessionEngine"><span>'+esc(label)+(data.cloud?' · '+esc(delivery?.text||'Сверяю версию'):' · На Mac')+'</span>'+
  (mine(p)?'<button class="plain" id="changeEngine">Сменить</button>':'')+'</div>'
 }
 const teamNotes=p=>p.notes.filter(z=>['draft','received','delivered','sending'].includes(z.state)&&z.author&&!z.job);
@@ -352,7 +354,7 @@ function providerDialog(){
  const target=n,old=part,project=data.provider,scope=data.cloud?'Все мои части':'Весь проект';
  panel('Провайдер монтажа','<div class="teamform"><div class="switch teamseg" id="engineScope"><button class="selected" data-i="one">Фрагмент '+number(n)+'</button><button data-i="project">'+scope+'</button></div>'+
  '<p id="engineHint"></p><div id="engines"></div><p class="hint">Провайдер получит задачу и доступ к материалам этой части на Mac. Для каждого провайдера сохраняется своя история. Запущенные и поставленные в очередь задачи продолжат работу с прежним выбором.</p>'+
- (typeof data.localHumor==='boolean'?'<section class="adviser"><div><strong>Юмор и смех</strong><small>Claude Code · Opus 5.6</small></div><button id="advisorSwitch" class="plain" role="switch" aria-label="Советы по юмору на этом Mac" aria-checked="'+data.localHumor+'">'+(data.localHumor?'Включено':'Выключено')+'</button><p class="hint">Только на этом Mac. Для совета отправляется короткое описание сцены без видео, имён и заметок. Провайдер монтажа остаётся прежним.</p></section>':'')+
+ (typeof data.localHumor==='boolean'?'<section class="adviser"><div><strong>Разбор правок с Opus</strong><small>Claude Code · Opus 5.6</small></div><button id="advisorSwitch" class="plain" role="switch" aria-label="Разбор правок с Opus на этом Mac" aria-checked="'+data.localHumor+'">'+(data.localHumor?'Включено':'Выключено')+'</button><p class="hint">При выборе Codex сверяем реплику и контекст каждой отправленной правки. Opus получает обезличенное описание сцены и типы правок без видео, имён и текста комментариев. Ход работы смотри во вкладке «Сессия». Astra сверит каждую правку после монтажа, затем сохранит версию. На это нужны дополнительные запросы к обоим провайдерам.</p></section>':'')+
  '<p id="engineError" class="warn" role="status" hidden></p><div class="row"><button id="checkTools" class="plain">Проверить вход</button><div class="grow"></div><button id="applyEngine" class="primary">Применить</button></div></div>');
  let whole=!mine(old),selection=whole?project:old.provider||'',tools=[],checking=false,check=0;
  if(whole){
@@ -365,6 +367,7 @@ function providerDialog(){
   $('engineHint').textContent=whole?'Заменит выбор для этого проекта только на твоём Mac. У других участников настройки сохранятся.':'Выбор для «'+old.title+'». В проекте по умолчанию '+engines[project]+'.';
   let items=(whole?[]:[['','Как в проекте']]).concat(Object.entries(engines).filter(x=>x[0]!=='local'));
   host.innerHTML=items.map(([id,label])=>{
+   if(id==='codex'&&data.editorProfile?.model==='gpt-6.3-astra'&&data.editorProfile?.effort==='high')label='Codex · Astra 6.3 · High';
    const t=tools.find(x=>x.key===id);
    let status=!id?engines[project]:!t?'Проверяю…':!t.installed?'Не установлен':t.signedIn===true?'Вход выполнен':t.signedIn===false?'Нужен вход':'Не удалось проверить вход';
    let link=t&&!t.installed&&native?'<button class="setup" data-docs="'+id+'">Установка</button>':t?.installed&&t.signedIn===false?'<button class="setup" data-login="'+id+'">Войти</button>':'';
@@ -397,7 +400,7 @@ function providerDialog(){
   if(pending)return;
   const enable=adv.getAttribute('aria-checked')!=='true';
   adv.disabled=true;
-  const ok=await post('humorAdvisor',{enable},enable?'Советы Opus 5.6 включены на этом Mac':'Советы по юмору отключены');
+  const ok=await post('humorAdvisor',{enable},enable?'Разбор правок с Opus 5.6 включён на этом Mac':'Совместный разбор с Opus отключён');
   if(ok){adv.setAttribute('aria-checked',String(enable));adv.textContent=enable?'Включено':'Выключено'}
   adv.disabled=false
  };

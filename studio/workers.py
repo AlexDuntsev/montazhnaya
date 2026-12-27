@@ -17,20 +17,26 @@ def execute(j,prompt,cwd=ROOT,resume=True):
  # subprocess the same physical working directory, including on resume.
  cwd=Path(cwd).resolve(strict=True)
  n=j['n'];jobdir=DATA/'jobs'/str(j['id']);jobdir.mkdir(exist_ok=True,parents=True)
+ import intent
+ dbmod=sys.modules[__package__+'.reviewdb' if __package__ else 'reviewdb']
  if j.get('kind') in ('edit','resolve'):
   import styleguide,references,humor
-  dbmod=sys.modules[__package__+'.reviewdb' if __package__ else 'reviewdb']
   assets=jobdir if cwd==ROOT.resolve() else cwd
   prompt+=styleguide.prepare(dbmod,j,assets)
   prompt+=references.prepare(dbmod,j,assets)
-  prompt+=humor.for_job(dbmod,j,assets,notice)
+  if j.get('_brief'):
+   prompt+=intent.instructions(j['_brief'])
+  else:
+   prompt+=humor.for_job(dbmod,j,assets,notice)
  key=j.get('provider','codex') if resume or j.get('kind') in ('resolve','check','repair') else 'codex'
  require(key in providers.NAMES,'Неизвестный провайдер монтажа.')
  name=providers.NAMES[key]
  with tx()as c:
   row=one(c,'SELECT sid FROM sessions WHERE n=? AND provider=?',(n,key))if resume else None
   session=row['sid']if row else None
- try:command,wire=providers.invocation(key,prompt,cwd,session)
+ try:command,wire=providers.invocation(key,prompt,cwd,session,
+      studio=key=='codex' and (bool(j.get('_brief')) or bool(j.get('_reading')) or intent.local(dbmod)),
+      read_only=j.get('kind')=='interpret',images=j.get('_images',()))
  except FileNotFoundError:raise Conflict(name+' не установлен. Выберите другой провайдер в настройках сессии.')
  reply=providers.Reply(key)
  child=env()
@@ -45,7 +51,7 @@ def execute(j,prompt,cwd=ROOT,resume=True):
    except BrokenPipeError:pass
    for b in process.stdout:
     update=reply.feed(b)
-    if update:
+    if update and j.get('kind')!='interpret':
      phase={'check':'Проверка логики · ','repair':'Исправление стыка · '}.get(j.get('kind'),'')
      notice(j,phase+update)
    rc=process.wait()
@@ -64,6 +70,7 @@ def execute(j,prompt,cwd=ROOT,resume=True):
    c.execute('INSERT OR IGNORE INTO sessions(n,provider,sid) VALUES(?,?,?)',(n,key,sid))
    require(one(c,'SELECT sid FROM sessions WHERE n=? AND provider=?',(n,key))['sid']==sid,'Сессия уже сменилась.')
    if key=='codex':c.execute('UPDATE parts SET session=? WHERE n=?',(sid,n))
+ if j.get('kind')=='interpret':return reply.text
  destination=cwd/'report.txt' if j.get('kind')=='check' else jobdir/'repair.txt' if j.get('kind')=='repair' else jobdir/'result.txt'
  destination.write_text(reply.text);return reply.text
 def request_notes(c,j):

@@ -167,7 +167,7 @@ def poster(path,at,dest):
  r=subprocess.run([BIN/'ffmpeg','-nostdin','-v','error','-y','-threads','2','-ss',str(at/30),'-protocol_whitelist','file','-i',path,'-frames:v','1','-vf','scale=416:234:force_original_aspect_ratio=decrease,pad=416:234:(ow-iw)/2:(oh-ih)/2','-q:v','3',dest])
  require(r.returncode==0 and dest.exists(),'Не удалось прочитать кадр')
 import branches
-def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='',first=0,frames=None,move_latest=True,thumb=36,job=None,transfer=None,portable_plan=None,direct=False):
+def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='',first=0,frames=None,move_latest=True,thumb=36,job=None,transfer=None,portable_plan=None,direct=False,checked=None):
  import ownership
  base=MEDIA/f'{n:02}'/f'v{v:03}'
  if transfer is not None:
@@ -217,6 +217,9 @@ def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='
    if job:
     j=one(c,"SELECT * FROM jobs WHERE id=? AND n=? AND state='running'",(job,n))
     require(j,'Сессия была остановлена. Монтаж сохранён отдельно.')
+    if checked is not None:
+     import intent
+     intent.verify_commit(c,j,checked,digest,portable_plan)
     if j['kind']=='restore':
      import revisions
      revisions.commit_restore(sys.modules[__name__],c,j,p)

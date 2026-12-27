@@ -227,6 +227,8 @@ def run():
  test_publisher_changes(create(),CASE/"Старая публикация",await_jobs)
  test_direct(create(),CASE/"Сразу",await_jobs,False)
  test_direct(create(),CASE/"Старый проект",await_jobs,True)
+ from test_intent import test_intent
+ test_intent(create(),CASE/"Разбор комментариев")
  from test_continuity import test_continuity
  test_continuity(create(),CASE/"Проверка логики")
  from test_syncstate import test_receipts
