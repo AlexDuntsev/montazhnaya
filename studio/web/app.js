@@ -139,7 +139,7 @@ function openPart(id,vid=null,mode='film',at=0){
  lane=(mode==='raw'&&version?.raw_frames)?'raw':'film';
  localStorage.setItem(scope+'-part',String(n));history.replaceState(null,'','#part='+n);
  menus();closeModal();$('mask').click();scrollToCurrent=true;showLists();setTab(false);
- if(!version){$('title').textContent=part.title;$('accept').disabled=true;return}
+ if(!version){$('sourceStrip').hidden=true;$('title').textContent=part.title;$('accept').disabled=true;return}
  showVideo(at);restoreDraft();renderPart();document.querySelector('main').scrollTop=0;document.title=number(n)+' · '+part.title+' — Монтажная';
 }
 function renderPart(){
@@ -182,6 +182,43 @@ function switchLane(newlane,sync=false,autoplay=false){
 $('film').onclick=()=>switchLane('film');$('raw').onclick=()=>switchLane('raw');$('link').onclick=()=>switchLane(raw()?'film':'raw',true);
 function rawSpan(f){return version.spans.find(([l,r])=>version.source+f>=l&&version.source+f<r)}
 const hasSlides=()=>!!(version?.slides||part?.events?.some(e=>e.type==='slides'&&e.version===version?.id));
+// Slide reviews reuse a continuous recording whose original strip may describe
+// a previous cut. Render from the same spans as the jump to the edited clip.
+let sourceVersion=null,sourceRange;
+function sourceKind(a){
+ return !a?'gap':a[2]==null?'out':a[3]==='other'?'other':'cut'
+}
+function sourceStrip(t,span){
+ const strip=$('sourceStrip');
+ if(!raw()||!version||data.generic||!hasSlides()||!version.raw_frames||!version.spans.length||!Number.isSafeInteger(version.source)){
+  if(!strip.hidden)strip.hidden=true;sourceVersion=null;return
+ }
+ const x=f=>38+Math.round(1844*clamp(f,0,version.raw_frames)/version.raw_frames);
+ if(sourceVersion!==version){
+  sourceVersion=version;sourceRange=null;
+  const paths={cut:'',other:'',out:''};
+  // Later occurrences of the same original frames must not mask the first match.
+  const track=Array(1844);
+  for(let i=version.spans.length-1;i>=0;i--){
+   const a=version.spans[i];
+   track.fill(sourceKind(a),x(a[0]-version.source)-38,x(a[1]-version.source)-38)
+  }
+  for(let i=0,end;i<track.length;i=end){
+   const kind=track[i];
+   end=i+1;while(end<track.length&&track[end]===kind)end++;
+   if(kind)paths[kind]+='M'+(38+i)+' 122H'+(38+end)+'v13H'+(38+i)+'z'
+  }
+  $('sourceUsed').setAttribute('d',paths.cut);$('sourceOther').setAttribute('d',paths.other);$('sourceOut').setAttribute('d',paths.out)
+ }
+ if(span!==sourceRange){
+  sourceRange=span;
+  const [ink,state]=({cut:['#D8FF43','В монтаже'],other:['#FFCC81','Другой микрофон'],out:['#C3A8FF','Вырезано'],gap:['#AAAABD','Исходная запись']})[sourceKind(span)];
+  $('sourceLabel').setAttribute('fill',ink);$('sourceState').textContent=state;
+  $('sourceDetail').textContent=span?.[2]!=null?'В ролике с  '+tc(span[2],true):span?'Отрезок  '+tc(span[0],true)+'  —  '+tc(span[1],true):''
+ }
+ $('sourceCursor').setAttribute('transform','translate('+x(t)+' 0)');
+ if(strip.hidden)strip.hidden=false
+}
 function fitViewport(){
  let w=$('screen').clientWidth,h=$('screen').clientHeight,k=Math.min(w/1920,h/1080);
  $('viewport').style.width=(1920*k)+'px';$('viewport').style.height=(1080*k)+'px'
@@ -221,8 +258,10 @@ function position(){
  let t=frame(),pct=t/Math.max(1,frames()-1)*100;
  $('time').textContent=tc(t,true);$('seek').value=t;$('viewed').style.width=pct+'%';$('handle').style.left=pct+'%';
  if(!raw()&&version.first&&v.currentTime>=(first()+frames())/30-.018&&!loading&&!fullEnd){fullEnd=true;v.pause();v.currentTime=(first()+frames()-.8)/30}
+ const a=raw()?rawSpan(t):undefined;
+ sourceStrip(t,a);
  if(!$('mapping').hidden){
-  let a=rawSpan(t);$('mapping').textContent='Запись '+tc(version.source+t,true)+'  ·  '+(a?.[2]!=null?('В монтаже с '+tc(a[2],true)+(a[3]==='other'?'  ·  Другой микрофон':'')):(a?'Вырезано  '+tc(a[0],true)+' – '+tc(a[1],true):'Исходная запись'))
+  $('mapping').textContent='Запись '+tc(version.source+t,true)+'  ·  '+(a?.[2]!=null?('В монтаже с '+tc(a[2],true)+(a[3]==='other'?'  ·  Другой микрофон':'')):(a?'Вырезано  '+tc(a[0],true)+' – '+tc(a[1],true):'Исходная запись'))
  }
  if(anchor===null)$('pin').querySelector('b').textContent=tc(t,true)
 }

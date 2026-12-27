@@ -49,7 +49,16 @@
   <div class="center">
    <div class="theater" id="theater">
     <div id="screen">
-     <div id="viewport"><video id="video" playsinline preload="auto" tabindex="-1"></video></div>
+     <div id="viewport"><video id="video" playsinline preload="auto" tabindex="-1"></video><div id="sourceStrip" hidden aria-hidden="true">
+      <svg viewBox="0 0 1920 160" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+       <path fill="#111117" d="M336 10h848v102H336zM0 112h1920v40H0z"/>
+       <g id="sourceLabel"><rect x="346" y="18" width="8" height="84" rx="4"/><text id="sourceState" x="380" y="46" font-size="28"/></g>
+       <text id="sourceDetail" x="380" y="89" font-size="27" fill="#F5F5FB"/>
+       <path fill="#555560" d="M38 122h1844v13H38z"/>
+       <path id="sourceOther" fill="#FFCC81"/><path id="sourceUsed" fill="#D8FF43"/><path id="sourceOut" fill="#C3A8FF"/>
+       <g id="sourceCursor"><rect x="-5" y="112" width="11" height="33" fill="#080808"/><rect x="-2" y="112" width="5" height="33" fill="#fff"/></g>
+      </svg>
+     </div></div>
      <div id="focusbar" hidden><button id="gridFocus" title="Увеличить сетку Zoom · Z">Zoom</button><button id="slideFocus" title="Увеличить презентацию · S">Слайд</button><button id="resetFocus" hidden title="Вернуть весь исходник · Esc">Весь кадр</button></div>
      <button id="bigplay" aria-label="Воспроизвести"><i data-i="play"></i></button>
      <div id="screenmsg" hidden></div>

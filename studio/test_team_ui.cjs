@@ -546,3 +546,40 @@ test('recheck is explicit, scoped to the current cut and shows the original coun
  w.latest=()=>false;
  assert.equal(w.retryMarkup({recheck:1}),'');
 });
+
+test('slide review strip follows this version and the same original frames as the jump control',t=>{
+ const {w,get,dom}=editor(); t.after(()=>dom.window.close());
+ const js=fs.readFileSync('studio/web/app.js','utf8');
+ Object.assign(w,{lane:'raw',version:{id:3,slides:true,raw_frames:300,source:900,spans:[
+  [900,1000,null,'out'],[1000,1150,18,'cut'],[1050,1110,222,'other'],[1150,1200,168,'other']
+ ]}});
+ w.eval(js.split('\n')[1]+'\nconst raw=()=>lane==="raw";\n'+js.slice(js.indexOf('function rawSpan('),js.indexOf('function fitViewport('))+
+        '\nwindow.draw=f=>sourceStrip(f,rawSpan(f))');
+ const strip=get('sourceStrip'),status=get('sourceState'),detail=get('sourceDetail');
+ assert.equal(strip.hidden,true);
+ w.draw(0);
+ assert.equal(strip.hidden,false);
+ assert.equal(status.textContent,'Вырезано');
+ assert.match(detail.textContent,/00:30:00.*00:33:10/);
+ assert.equal(get('sourceCursor').getAttribute('transform'),'translate(38 0)');
+ w.draw(100);
+ assert.equal(status.textContent,'В монтаже');
+ assert.equal(detail.textContent,'В ролике с  00:00:18');
+ w.draw(160);
+ assert.equal(status.textContent,'В монтаже');
+ assert.equal(get('sourceUsed').getAttribute('d'),'M653 122H1575v13H653z');
+ w.draw(250);
+ assert.equal(status.textContent,'Другой микрофон');
+ assert.equal(detail.textContent,'В ролике с  00:05:18');
+ assert.equal(get('sourceOther').getAttribute('d'),'M1575 122H1882v13H1575z');
+ w.version={...w.version,id:4,spans:[[900,1200,null,'out']]};
+ w.draw(250);
+ assert.equal(status.textContent,'Вырезано');
+ assert.equal(get('sourceUsed').getAttribute('d'),'');
+ assert.equal(get('sourceOut').getAttribute('d'),'M38 122H1882v13H38z');
+ for(const [lane,generic,slides] of [['film',false,true],['raw',true,true],['raw',false,false]]){
+  w.lane=lane;w.data.generic=generic;w.version.slides=slides;w.draw(110);assert.equal(strip.hidden,true)
+ }
+ w.part.events=[{type:'slides',version:4}];w.draw(110);assert.equal(strip.hidden,false);
+ w.version={...w.version,spans:[]};w.draw(10);assert.equal(strip.hidden,true)
+});
