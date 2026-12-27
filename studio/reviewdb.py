@@ -12,6 +12,7 @@ Z=ROOT/'.work/long/rhythm/zoomcut'
 HAS_PITCH=not GENERIC and (Z/'partnames.json').is_file()
 DATA=ROOT/'Review' if GENERIC else Path(os.environ.get('PITCH_REVIEW_DATA',ROOT/'.work/review' if HAS_PITCH else SUPPORT/'Каталог')).resolve()
 DESK=Path(BOARD['desk']) if GENERIC else Path(os.environ.get('PITCH_DESKTOP',Path.home()/'Desktop/Питч вслепую')).resolve()
+if HAS_PITCH and ROOT.parent.parent==Path('/Volumes/T9') and 'PITCH_DESKTOP' not in os.environ:DESK=ROOT/'Просмотр'
 BIN=Path(os.environ.get('PITCH_BIN',INSTALL/'.work/env/bin'))
 MEDIA=DATA/'media'
 for folder in (DATA,MEDIA,DATA/'jobs',DATA/'thumbs',DATA/'receipts'):folder.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -238,6 +239,7 @@ def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='
    if job:
     c.execute("UPDATE notes SET state='done',resolved=? WHERE job=?",(vid,job))
     c.execute("UPDATE jobs SET output=? WHERE id=?",(vid,job))
+   if transfer is not None:branches.follow_handover(sys.modules[__name__],c,n)
    log(c,n,'approved' if approved else ('version' if v else 'draft'),summary,vid)
   return vid
 def default_provider(c):

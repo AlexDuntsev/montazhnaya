@@ -9,12 +9,43 @@ const noteLabel=(z,done)=>({draft:z.author?'От соавтора':'Чернов
 const mine=p=>!data?.cloud||!!p?.owner?.mine&&!p.owner.pending;
 const who=p=>p?.owner?.people?.length>1?p.owner.name:p?.owner?.mine?'Моя часть':p?.owner?.name||'Свободно';
 const blockedForReview=p=>!!p?.owner&&!!(p.fork||p.owner.pending||p.owner.taking||p.owner.waiting||p.owner.loading||p.owner.people?.length>1||p.owner.held&&!p.owner.mine);
+function transferStatus(p,d=data?.cloud){
+ if(!d||p?.latest==null)return null;
+ const v=lastV(p),t=d.transfer?.n===p.n&&d.transfer.v===v?.v?d.transfer:null;
+ if(!v)return null;
+ const number=d.readyParts?.[p.n],was=Number.isInteger(number)&&number!==v.v?' Раньше на Диске — v'+num(number)+'.':'';
+ const mirror=d.target==='folder';
+ // Old servers do not know a digest per tip. A version number by itself
+ // cannot prove delivery when two people have made different v02 cuts.
+ const known=d.matched?.[p.n]===v.v&&!p.owner?.waiting;
+ const missing=!!p.owner?.waiting||!!t||(!known&&!p.owner?.loading&&p.owner?.mine&&!!v.localEdit);
+ const at=d.last?' Последняя сверка — '+timeStr(d.last)+'.':'';
+ const state=(kind,text,title)=>({kind,text,title:v.label+' · '+title});
+ if(d.paused&&missing)return state('paused','На паузе','Передача остановлена. Продолжи её в настройках Диска.'+was);
+ if((d.error||!d.authorized)&&missing)return state('warn','Ждёт отправки',(d.error||'Войди в Google для передачи.')+was);
+ if(t){
+  if(t.step==='publish')return state('sync','Публикую '+v.label,'Файлы сверены. Передаю команде новую версию.'+was);
+  const step=t.step==='verify'?'Сверяю':'Загружаю',file=t.lane==='film'?'монтаж':'запись с исходником';
+  return state('sync',step+' '+t.index+'/'+t.total,step+' '+file+' · '+t.index+' из '+t.total+'.'+was);
+ }
+ if(missing)return state('sync','В очереди',v.label+' сохранена. Передача начнётся автоматически.'+was);
+ if(known&&d.last&&!d.error&&!d.paused&&d.authorized&&d.fresh!==false){
+  return state('ok',(mirror?'В папке':'На Диске')+' · '+v.label,
+   (mirror?'Копия в папке Finder. Облачную передачу выполняет Google Диск.':'Файлы и запись этой версии доступны команде на Диске.')+at);
+ }
+ if(known)return state('paused','Сверка ожидается',d.error||'Проверю доступность после подключения.'+at);
+ return null
+}
 function labelOwner(p){
- if(!p?.owner||p.approved)return '';
- const o=p.owner;
+ if(!p?.owner)return '';
+ const o=p.owner,delivery=transferStatus(p);
  const live=o.activity?.length?'В работе · '+o.activity.map(a=>a.name).join(', '):'';
- const msg=p.fork?'Конфликт · '+p.fork.heads.length+' '+(p.fork.heads.length<5?'версии':'версий'):o.pending?'Сверяю с Диском…':o.waiting?'Версия на этом Mac':o.loading?'Получаю ветку…':live|| (o.people?.length>1?o.name:o.mine?'У меня':o.held?o.name:'');
- return msg?'<span class="byline '+(p.fork?'conflict':o.mine?'mine':'')+'">'+esc(msg)+'</span>':''
+ const show=delivery&&(delivery.kind!=='ok'||o.mine)&&!p.fork&&!o.pending&&!o.loading&&(!live||delivery.kind!=='ok');
+ const msg=p.fork?'Конфликт · '+p.fork.heads.length+' '+(p.fork.heads.length<5?'версии':'версий'):o.pending?'Сверяю с Диском…':o.loading?'Получаю ветку…':show?delivery.text:p.approved?'':live||(o.people?.length>1?o.name:o.mine?'У меня':o.held?o.name:'');
+ if(!msg)return '';
+ const kind=p.fork?'conflict':show?'delivery '+delivery.kind:o.mine?'mine':'';
+ const tip=show?delivery.title+(o.name?' Монтаж · '+o.name:''):msg;
+ return '<span class="byline '+kind+'" title="'+esc(tip)+'">'+esc(msg)+'</span>'
 }
 const actions={
  claim:['Взять в работу','Начинай сразу на этом Mac. Если часть уже монтируют, выбери «Вместе».','Все свободные','Взять в работу'],
@@ -50,7 +81,7 @@ function ownerTools(){
  b.classList.toggle('mine',o.mine);
  b.classList.toggle('locked',o.held&&!o.mine);
  const p=part;
- b.textContent=o.pending?'Освобождаю…':o.taking?'Моя часть':o.mine?(o.waiting?'Версия на Mac':o.people?.length>1?'Вместе · '+o.people.length:'Моя часть'):o.held?'Работать вместе':'Взять в работу';
+ b.textContent=o.pending?'Освобождаю…':o.taking?'Моя часть':o.mine?(o.waiting?(transferStatus(p)?.text||'В очереди'):o.people?.length>1?'Вместе · '+o.people.length:'Моя часть'):o.held?'Работать вместе':'Взять в работу';
  b.disabled=o.pending||initializing()||(!o.mine&&!availableFor(part,o.held?'join':'claim'));
  b.title=o.info||(initializing()?'Загружаю проект с Диска':o.pending?'Сверяю выбор с Диском':o.mine?'Участники и передача части':o.held?'Подключиться к монтажу · '+o.name:'Сразу начать монтаж на этом Mac');
  b.onclick=()=>o.mine?ownershipPanel('release',true):startHere(p);
@@ -110,7 +141,7 @@ function ownershipPanel(mode='claim',single=false){
   const scroll=list.scrollTop;
   list.innerHTML=shown.map(p=>{
     const o=p.owner||{};
-    const state=o.pending?'Синхронизация…':p.approved?'Утверждено':o.waiting?'Версия на Mac':p.fork?'Конфликт · '+who(p):o.activity?.length?'В работе · '+who(p):who(p);
+    const state=o.pending?'Синхронизация…':p.approved?'Утверждено':o.waiting?(transferStatus(p)?.text||'В очереди'):p.fork?'Конфликт · '+who(p):o.activity?.length?'В работе · '+who(p):who(p);
     const enabled=availableFor(p,mode);
     const options=mode==='claim'&&availableFor(p,'join')?'<button class="joinHere" data-join="'+p.n+'">Вместе</button>':'';
     return '<div class="assignRow"><label class="batchPick"><input type="checkbox" data-number="'+p.n+'" '+(chosen.has(p.n)?'checked':'')+' '+(enabled?'':'disabled')+'><span>'+number(p.n)+'</span><strong>'+esc(p.title)+'</strong><em class="'+(o.mine?'mine':'')+'">'+esc(state)+'</em></label>'+options+'</div>'
@@ -244,99 +275,65 @@ function observerActions(p){
  const sending=p.notes.some(x=>x.state==='sending'),sent=p.notes.some(x=>x.state==='delivered');
  const enter=o?.held?'Работать вместе':'Взять в работу';
  const own=!o?.held&&ownSelection(p);
- const title=o?.held?enter:count?'Начать монтаж · '+count:own?'Взять и запустить · '+own.length:team?'Выбрать правки · '+team:enter;
+ const title=o?.held?enter:count?'Начать монтаж · '+count:own?'Взять и запустить · '+own.length:enter;
  let status=count?(o?.held?'Личные правки · '+count:'Проверь комментарии перед отправкой.'):
   sending?'Замечания сохранены на Mac.':own?'Твои правки на Диске · '+own.length:sent?'Замечания на Диске · '+team:
-  team?'Правки команды · '+team:o?.held?'':'Начинай сразу на этом Mac.';
+  team?'Замечания · '+team:o?.held?'':'Начинай сразу на этом Mac.';
  if(count&&!latest())status='Для отправки открой текущую версию. Таймкоды сохранятся.';
  if(o?.pending)status='Сверяю состав с Диском.';
  if(o?.info&&!o.mine)status=o.info;
  const can=availableFor(p,o?.held?'join':'claim')&&!initializing()&&(o?.held||!count||latest());
  return takeoverRow(p)+progressCard(p)+(status?'<p>'+esc(status)+'</p>':'')+'<button class="send" id="startHere" '+(can?'':'disabled')+'>'+title+'</button>'+
-   (own?'<button class="linkbtn" id="chooseHere" '+(can?'':'disabled')+'>Выбрать отдельные правки</button>':'')+
    (count?'<button class="linkbtn" id="suggest" '+(latest()?'':'disabled')+'>Только передать команде · '+count+'</button>':'')
 }
-async function enterEditor(choose=false){
+async function enterEditor(){
  const target=part,vid=version.id;
  if(target.owner.held)return startHere(target);
  if($('note').value.trim()){toast('Сохрани набранный комментарий');return}
- const selection=choose?null:ownSelection(target);
+ const selection=ownSelection(target);
  if(!await startHere(target)||part.n!==target.n||version.id!==vid||!mine(part))return;
  if(selection)return dispatchHere(target,selection);
  if(personalCount(part)&&latest())send(false);
- else if(teamNotes(part).length)teamInbox(part.n)
 }
 
 function sessionProvider(p,job){
  if(job?.revision)return '<div class="sessionEngine"><span>'+(job.revision==='animate'?'Вставка анимации':'Восстановление версии')+' · На Mac</span></div>';
- const ready=!p.owner?.waiting&&data.cloud?.readyParts?.[p.n]===lastV(p)?.v;
- return '<div class="sessionEngine"><span>'+esc(engineName(p,true))+(data.cloud?' · '+(ready?'На Диске':'Ждёт Диск'):' · На Mac')+'</span>'+
+ const delivery=transferStatus(p);
+ return '<div class="sessionEngine"><span>'+esc(engineName(p,true))+(data.cloud?' · '+esc(delivery?.text||'Сверяю версию'):' · На Mac')+'</span>'+
  (mine(p)?'<button class="plain" id="changeEngine">Сменить</button>':'')+'</div>'
 }
 const teamNotes=p=>p.notes.filter(z=>['draft','received','delivered','sending'].includes(z.state)&&z.author&&!z.job);
-function incoming(){
- return !data?.cloud?[]:ordered().filter(mine).flatMap(p=>teamNotes(p).map(z=>({p,z})))
+function noteDispatch(p,z){
+ if(!data.cloud||!mine(p)||!latest()||p.approved||p.busy||p.error||p.fork||p.jobs.length||
+    !z.author||z.job||!['draft','received','delivered'].includes(z.state))return '';
+ const v=p.versions.find(x=>x.id===p.latest);
+ if(!v)return '';
+ const title=z.version===p.latest?'В монтаж':'Применить к '+v.label;
+ return '<button class="plain" data-action="dispatch" title="Отправить только это замечание в монтаж">'+esc(title)+'</button>'
 }
-function teamInbox(only=null){
- if(!part||!pauseForTools())return;
- const rows=incoming().filter(({p})=>only===null||p.n===only);
- if(!rows.length){toast('Все входящие разобраны');return}
- panel('Правки команды','<div class="teamform"><p>Отметь, что передать в монтаж. Замечания к одной части уйдут вместе. Твои черновики останутся на месте.</p>'+
- '<div class="row"><button id="incomingAll" class="plain">Выбрать к текущим версиям</button><div class="grow"></div><span class="hint" id="incomingCount"></span></div>'+
- '<div class="incomingList">'+rows.map(({p,z})=>{
-  const label=p.versions.find(x=>x.id===z.version)?.label||'';
-  const timing=z.whole?'Весь фрагмент':(z.lane==='raw'?'Исходник':'Монтаж')+' · '+tc(z.at,true)+(z.until?' – '+tc(z.until-1,true):'');
-  return '<div class="incomingLine"><label><input type="checkbox" value="'+z.id+'" '+(p.approved?'disabled':'')+'><div>'+
-   '<b>'+number(p.n)+' · '+esc(p.title)+'</b><small>'+esc(z.author)+' · '+esc(label)+' · '+timing+'</small><p>'+esc(z.text)+'</p>'+
-   '<small>'+(z.edited||z.stamp?esc(timeStr(z.edited||z.stamp)):'Дата не указана')+(z.refs?.length?' · Референсы · '+z.refs.length:'')+'</small>'+
-   (p.approved?'<strong>Сначала верни часть в работу</strong>':p.latest!==z.version?'<strong>К предыдущей версии</strong>':'')+
-   '</div></label><button class="plain" data-open="'+z.id+'">Показать</button></div>'
- }).join('')+'</div><p id="inboxError" class="warn" hidden></p>'+
- '<div class="row"><div class="grow"></div><button id="sendSelected" class="primary" disabled>Отправить на правку</button></div></div>','wide');
- const selected=new Set();
- const box=$('sendSelected'),all=$('incomingAll');
- function paint(){
-  const count=selected.size;
-  $('incomingCount').textContent='Выбрано '+count+' из '+rows.length;
-  all.textContent=count?'Снять выбор':'Выбрать к текущим версиям';
-  box.disabled=!count||count>500;
-  box.textContent='Отправить на правку'+(count?' · '+count:'');
-  warn('inboxError',count>500?'Отправь до 500 замечаний за один раз.':'');
- }
- const list=document.querySelector('.incomingList');
- list.onchange=e=>{let id=+e.target.value;if(e.target.checked)selected.add(id);else selected.delete(id);paint()};
- list.onclick=e=>{
-  const b=e.target.closest('button[data-open]');if(!b)return;
-  const {p,z}=rows.find(r=>r.z.id===+b.dataset.open);
-  closeModal();openPart(p.n,z.version,z.lane,z.at)
- };
- all.onclick=()=>{
-  const choosing=!selected.size;
-  selected.clear();
-  if(choosing)rows.filter(r=>!r.p.approved&&r.p.latest===r.z.version).forEach(r=>selected.add(r.z.id));
-  for(let b of list.querySelectorAll('input'))b.checked=selected.has(+b.value);
-  paint()
- };
- box.onclick=async()=>{
-  if(pending||!selected.size)return;
-  const selection=rows.filter(r=>selected.has(r.z.id)).map(({p,z})=>({id:z.id,latest:p.latest,version:z.version,nonce:z.nonce,text:z.text,refs:z.refs}));
-  if(new TextEncoder().encode(JSON.stringify(selection)).length>510000){warn('inboxError','Слишком много текста. Отправь в два приёма.');return}
-  box.disabled=true;
-  const ok=await post('dispatch',{selection},'Передано в монтаж · '+selection.length);
-  if($('sendSelected')!==box)return;
-  if(ok){closeModal();setTab(true)}
-  else{paint();warn('inboxError',$('toast').textContent)}
- };
- paint()
+function dispatchNote(p,z){
+ if(p!==part||!p.notes.includes(z)||!noteDispatch(p,z))return;
+ return dispatchHere(p,[{id:z.id,latest:p.latest,version:z.version,nonce:z.nonce,text:z.text,refs:z.refs}])
 }
-$('inbox').onclick=()=>teamInbox();
 
+function cloudIndicator(d){
+ if(!d)return {kind:'off',label:'Диск',tip:'Совместная работа · ⌘G'};
+ const folder=d.target==='folder';
+ const backlog=d.queued?' В очереди — '+d.queued+'.':'';
+ const last=d.last?' Последняя сверка — '+timeStr(d.last)+'.':'';
+ if(d.paused)return {kind:'paused',label:'Пауза',tip:'Передача на паузе.'+backlog+last};
+ if(d.error||!d.authorized)return {kind:'warn',label:'Нет связи',tip:(d.error||'Войди в Google для обмена.')+backlog+last};
+ if(d.pending)return {kind:'sync',label:d.transfer?'Передача':'Сверка',tip:d.pending+backlog};
+ if(d.queued)return {kind:'sync',label:'В очереди',tip:'Ждут передачи · '+d.queued+last};
+ if(d.verified)return {kind:'ok',label:folder?'В папке':'На Диске',tip:(folder?'Проверена папка Finder. Загрузку в облако выполняет Диск.':'Общие изменения сверены с Google Диском.')+last};
+ return {kind:'sync',label:'Сверка',tip:'Ожидаю подтверждения.'+last}
+}
 function teamHeader(){
- const el=$('cloud'),d=data?.cloud;
- let flag=!d?'off':d.paused?'paused':d.error||!d.authorized?'warn':d.pending?'sync':'ok';
- el.dataset.status=flag;
- el.querySelector('span').textContent=d?(isPeer()?'Соавтор':'Диск'):'Диск';
- el.title=d?(d.paused?'Обмен на паузе':d.error||d.pending||(d.last?'Синхронизировано · '+timeStr(d.last):'Диск подключён')):'Совместная работа · ⌘G';
+ const el=$('cloud'),d=data?.cloud,status=cloudIndicator(d);
+ el.dataset.status=status.kind;
+ el.querySelector('span').textContent=status.label;
+ el.title=status.tip;
+ el.setAttribute('aria-label','Совместная работа · '+status.tip);
  ownerTools();
  updateAssignments?.();
  updateBatch?.();
@@ -345,9 +342,6 @@ function teamHeader(){
  $('provider').title='На этом Mac · '+engineName(mine(part)?part:null);
  $('bulk').disabled=!data?.parts?.length;
  guideHeader();
- const count=incoming().length;
- $('inbox').hidden=!count;
- $('inbox').querySelector('span').textContent=count;
 }
 function pauseForTools(){
  if(importing)return false;
@@ -358,6 +352,7 @@ function providerDialog(){
  const target=n,old=part,project=data.provider,scope=data.cloud?'Все мои части':'Весь проект';
  panel('Провайдер монтажа','<div class="teamform"><div class="switch teamseg" id="engineScope"><button class="selected" data-i="one">Фрагмент '+number(n)+'</button><button data-i="project">'+scope+'</button></div>'+
  '<p id="engineHint"></p><div id="engines"></div><p class="hint">Провайдер получит задачу и доступ к материалам этой части на Mac. Для каждого провайдера сохраняется своя история. Запущенные и поставленные в очередь задачи продолжат работу с прежним выбором.</p>'+
+ (typeof data.localHumor==='boolean'?'<section class="adviser"><div><strong>Юмор и смех</strong><small>Claude Code · Opus 5.6</small></div><button id="advisorSwitch" class="plain" role="switch" aria-label="Советы по юмору на этом Mac" aria-checked="'+data.localHumor+'">'+(data.localHumor?'Включено':'Выключено')+'</button><p class="hint">Только на этом Mac. Для совета отправляется короткое описание сцены без видео, имён и заметок. Провайдер монтажа остаётся прежним.</p></section>':'')+
  '<p id="engineError" class="warn" role="status" hidden></p><div class="row"><button id="checkTools" class="plain">Проверить вход</button><div class="grow"></div><button id="applyEngine" class="primary">Применить</button></div></div>');
  let whole=!mine(old),selection=whole?project:old.provider||'',tools=[],checking=false,check=0;
  if(whole){
@@ -397,6 +392,15 @@ function providerDialog(){
    finally{b.disabled=false}
   }
  };
+ const adv=$('advisorSwitch');
+ if(adv)adv.onclick=async()=>{
+  if(pending)return;
+  const enable=adv.getAttribute('aria-checked')!=='true';
+  adv.disabled=true;
+  const ok=await post('humorAdvisor',{enable},enable?'Советы Opus 5.6 включены на этом Mac':'Советы по юмору отключены');
+  if(ok){adv.setAttribute('aria-checked',String(enable));adv.textContent=enable?'Включено':'Выключено'}
+  adv.disabled=false
+ };
  $('checkTools').onclick=refreshAuth;
  $('applyEngine').onclick=async()=>{
   if(pending)return;
@@ -421,9 +425,19 @@ function drawCloudState(){
  if(!$('cloudState')||!data?.cloud||!$('dialog').open)return;
  const s=data.cloud;
  const host=s.role==='host';
- $('cloudState').innerHTML='<div class="row"><b>'+esc(host?'Основной Mac':'Соавтор')+'</b><div class="grow"></div><span class="statusline">'+Object.keys(s.readyParts||{}).length+' / '+data.parts.length+' частей</span></div><p>'+
-  esc(s.paused?'Синхронизация на паузе':s.error||s.pending||(!s.authorized?'Войди в Google для обмена':s.last?'Последняя проверка · '+timeStr(s.last):'Подключаю папку…'))+'</p>';
- $('cloudState').classList.toggle('needs',!!s.error||!s.authorized);
+ const status=cloudIndicator(s);
+ const confirmed=Object.keys(s.matched||{}).length;
+ const count=data.parts.reduce((n,p)=>n+p.notes.filter(z=>z.state==='draft'&&!z.author).length,0);
+ const transfer=s.transfer&&data.parts.find(p=>p.n===s.transfer.n);
+ const info=transfer&&transferStatus(transfer,s);
+ const head=s.head?'Снимок '+s.head.slice(0,8):'';
+ const target=s.target==='folder'?'Папка Finder':'Google Диск';
+ const privateInfo=count?'Личные черновики · '+count+'. Команда увидит их после отправки.':'Личные черновики остаются на этом Mac до отправки.';
+ $('cloudState').dataset.sync=status.kind;
+ $('cloudState').innerHTML='<div class="row"><b>'+esc(host?'Основной Mac':'Соавтор')+'</b><div class="grow"></div><span class="statusline">'+(confirmed+' / '+data.parts.length)+' частей сверено</span></div><p role="status">'+esc(status.tip)+'</p>'+
+   (info?'<p>'+esc(transfer.title+' · '+info.title)+'</p>':'')+
+   '<small>'+esc([target,head].filter(Boolean).join(' · '))+'</small><small>'+esc(privateInfo)+'</small>';
+ $('cloudState').classList.toggle('needs',status.kind==='warn');
 }
 $('dialog').addEventListener('close',()=>{clearInterval(loginTimer);dialogMode=''});
 function openCloud(mode){

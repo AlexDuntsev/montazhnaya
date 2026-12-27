@@ -197,3 +197,44 @@ if(!search.has('project')&&!search.has('library')&&/^[a-f0-9]{32}$/.test(lastPro
  setInterval(()=>{if(!document.hidden)refresh()},2300);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();else rememberFrame()})
 }
+
+// The native controller supplies a signed Sparkle offer. Never take release
+// metadata, download URLs or shell commands from a project or from its peers.
+(()=>{
+ const button=$('installUpdate'),badge=$('appVersion');
+ function save(){
+  if(!version||standaloneLibrary)return;
+  saveDraft();
+  rememberFrame();
+ }
+ window.studioRelease=payload=>{
+  const label=typeof payload?.version==='string'?payload.version:'';
+  const enabled=!!native&&/^\d+\.\d+\.\d+$/.test(label);
+  button.hidden=!enabled;
+  button.disabled=!!payload?.busy;
+  button.querySelector('span').textContent=button.disabled?'Обновление…':'Обновиться';
+  button.title=enabled?'Установить «Монтажную» '+label:'';
+  button.setAttribute('aria-label',button.title);
+  if(payload?.message)toast(payload.message,4600);
+ };
+ window.studioUpdateReady=async prepare=>{
+  if(pending||importing||(version&&refBusy())||$('dialog').open||$('refPreview').open)
+   return {ready:false,reason:'Сначала заверши действие в открытом окне.'};
+  save();
+  const status=await library({action:prepare?'updatePrepare':'updateStatus'});
+  if(prepare&&status.ready){v.pause();save();document.body.inert=true}
+  return status
+ };
+ window.studioCancelUpdate=async()=>{
+  document.body.inert=false;
+  await library({action:'updateCancel'});
+ };
+ window.studioBeforeQuit=async()=>{
+  save();
+  if(!standaloneLibrary)await library({action:'flushOnQuit'});
+ };
+ button.onclick=()=>{if(!button.hidden&&!button.disabled)native?.postMessage({action:'installRelease'})};
+ badge.disabled=!native;
+ badge.onclick=()=>native?.postMessage({action:'probeRelease'});
+ native?.postMessage({action:'releaseInfo'});
+})();

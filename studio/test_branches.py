@@ -167,6 +167,13 @@ def test_branches(host,folder,await_jobs):
     seen=[]
     def assistant(job,prompt,cwd,resume):
         assert job['provider']=='claude' and not resume
+        if job['kind']=='check':
+            check=json.loads((cwd/'check.json').read_text())
+            assert check['regions'] and (cwd/'001-before.mp4').is_file() and (cwd/'001-after.mp4').is_file()
+            report=dict(id=check['id'],regions=[dict(id=r['id'],frame=r['start'],verdict='ok',before='one shot',
+                        after='second shot',reason='Two connected shots.') for r in check['regions']])
+            (cwd/'report.json').write_text(json.dumps(report))
+            return 'Check done'
         assert all((cwd/f).is_file() for f in ('left.mp4','right.mp4','film.mp4','review.mp4','compare.json'))
         assert 'left.mp4 (версия А' in prompt and 'right.mp4 (версия Б' in prompt
         details=json.loads((cwd/'compare.json').read_text())['sources']
@@ -408,6 +415,13 @@ def test_races(host,folder,await_jobs):
     fake.write_text("""#!/bin/sh
 set -eu
 [ "$1" = exec ]
+if [ -s check.json ]; then
+ cat >/dev/null
+ id=$(/usr/bin/plutil -extract id raw -o - check.json)
+ printf '{"id":"%s","regions":[{"id":1,"frame":0,"verdict":"ok","before":"first shot","after":"second shot","reason":"Two shots in order"}]}' "$id" >report.json
+ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Check completed"}}' '{"type":"turn.completed"}'
+ exit 0
+fi
 [ -s left.mp4 ] && [ -s right.mp4 ] && [ -s film.mp4 ] || exit 5
 grep -q 'left.mp4'
 grep -q 'test-choice' compare.json

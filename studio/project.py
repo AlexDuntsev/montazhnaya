@@ -159,7 +159,8 @@ def revise(j,v,notes,work):
  base=load(version_path(n,v['v'],'timeline.json'))
  plan=cut(base,notes)if all(x['source_version']==v['v']for x in notes)else None
  summary='Вырезаны отмеченные интервалы. В исходнике сохранён весь отрезок.'
- if plan is None:
+ by_agent=plan is None
+ if by_agent:
   q=work/'Правка';q.mkdir(exist_ok=True)
   clone(orig,q/'original.mp4')
   clone(Path(v['path']),q/'current.mp4')
@@ -183,6 +184,18 @@ def revise(j,v,notes,work):
  else:makevideo(plan,orig,work,out)
  frames=sum(s['b']-s['a']for s in plan['shots'])
  require(probe(out)==(frames,1920,1080)and sha(out)!=v['sha'],'Полученная версия не соответствует монтажному листу.')
+ import continuity
+ try:
+  if by_agent:
+   db=sys.modules[__package__+'.reviewdb' if __package__ else 'reviewdb']
+   worker=sys.modules[__package__+'.workers' if __package__ else 'workers']
+   plan,summary=continuity.review(db,worker,j,work,base,plan,Path(v['path']),out,notes,summary,q,
+       lambda p:check_plan(p,total),lambda p,w,f:makevideo(p,orig,w,f),direct.is_file())
+   frames=continuity.length(plan)
+  else:
+   continuity.technical(out,frames)
+   notice(j,'Точная правка · проверил границы звука и видео локально.')
+ except continuity.Conflict as exc:raise Conflict(str(exc)) from exc
  num=v['v']+1
  while version_path(n,num,'film.mp4').is_file():num+=1
  store_plan(n,num,plan)

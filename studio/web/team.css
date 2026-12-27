@@ -96,17 +96,7 @@ header .teamtool svg,.bulkButton svg{width:17px;height:17px;stroke:currentColor;
 @media(max-width:990px){header .brand strong,#cloud>span{display:none}header .brand{width:auto}#projectname{max-width:124px}}
 @media(max-width:680px){.bulkEditor{grid-template-columns:1fr}#checklist{max-height:220px}#batchSummary{display:none}}
 [hidden]{display:none!important}
-#inbox{color:#e1d7fe;background:#252233;border-color:#393350}
-#inbox span{margin-left:auto;background:var(--lav);color:#17131e;padding:1px 7px;border-radius:20px;font-size:12px}
-.incomingList{max-height:52vh;overflow:auto;scrollbar-width:thin}
-.incomingLine{display:flex;align-items:flex-start;border-top:1px solid var(--edge);gap:14px;padding:13px 10px 15px}
-.incomingLine label{flex:1;display:flex;gap:12px;min-width:0;cursor:pointer}
-.incomingLine input{margin-top:3px}
-.incomingLine b,.incomingLine small{display:block;overflow-wrap:anywhere}
-.incomingLine small{font-size:12px;color:var(--lav);margin:3px 0}
-.incomingLine strong{color:var(--warn);font-weight:500;font-size:12px}
-.incomingLine p{font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45;color:#e3e3ed;margin:6px 0 0;font-weight:400}
-.incomingLine:has(:checked){background:#dcfa6b07}
+.adviser{padding:14px 16px;display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px 12px;border:1px solid #383941;border-radius:14px;background:#1e1f24}.adviser small{display:block;color:#c4b8ff;margin-top:3px}.adviser .hint{grid-column:1/-1;margin:0;font-size:13px}.adviser button[aria-checked=true]{color:#dcfa6b;background:#2c321e}.adviser button[aria-checked=false]{color:#d0d0d6;background:#303138}
 #appVersion{font:550 12px/1.1 -apple-system,"Helvetica Neue",sans-serif;font-variant-numeric:tabular-nums;letter-spacing:.03em;border:1px solid #3b3e45;border-radius:7px;padding:5px 8px;white-space:nowrap;flex-shrink:0;color:#c7c9d0}
 @media(max-width:1210px){#gauge{display:none}header{gap:11px}}
 @media(max-width:1090px){header .brand strong{display:none}header .brand{width:auto}#projectname{max-width:128px}}
@@ -217,3 +207,23 @@ header .teamtool svg,.bulkButton svg{width:17px;height:17px;stroke:currentColor;
  .conversation .composebox textarea{height:44px;min-height:44px;max-height:15vh;margin:7px 0}
  #outbox{padding:10px 14px 12px;gap:6px}
 }
+
+.clip .byline.delivery.ok{color:#cce891}
+.clip .byline.delivery.sync,#cloud[data-status=sync],#cloudState[data-sync=sync] .statusline{color:#c9b9ff}
+.clip .byline.delivery.warn,#cloud[data-status=warn],#cloudState[data-sync=warn] .statusline{color:var(--warn)}
+.clip .byline.delivery.paused,#cloudState[data-sync=paused] .statusline{color:var(--mid)}
+#cloudState small{display:block;color:var(--mid);margin-top:7px;line-height:1.45;font-size:12px}
+.releaseControls{display:flex;align-items:center;gap:8px;flex:none}
+#appVersion:hover,#appVersion:focus-visible{color:var(--lime);border-color:#7e875f}
+#installUpdate{background:var(--lime);color:#171a10;display:flex;gap:6px;align-items:center;padding:0 10px;height:29px;font-size:12px;font-weight:650;border-radius:8px;white-space:nowrap;transition:background .15s}
+#installUpdate[hidden]{display:none}
+#installUpdate:hover{background:#eaff9c}
+#installUpdate:active{background:#c9ec5c}
+#installUpdate svg{width:15px;height:15px}
+#installUpdate:disabled{opacity:.82}
+header .project{min-width:0}
+header #cloud span{white-space:nowrap}
+@media(max-width:1490px){header:has(#installUpdate:not([hidden])){gap:12px}header:has(#installUpdate:not([hidden])) #gauge{display:none}header:has(#installUpdate:not([hidden])) .brand{width:auto;padding-right:10px}}
+@media(max-width:1320px){header:has(#installUpdate:not([hidden])) .brand strong{display:none}header:has(#installUpdate:not([hidden])) #projectname{max-width:155px}}
+@media(max-width:1160px){header:has(#installUpdate:not([hidden])) #progress{display:none}header:has(#installUpdate:not([hidden])) .brand{padding-right:0}header:has(#installUpdate:not([hidden])){padding-right:13px;gap:9px}}
+@media(max-width:1030px){header:has(#installUpdate:not([hidden])) #installUpdate svg{display:none}header:has(#installUpdate:not([hidden])) #projectname{max-width:105px}header:has(#installUpdate:not([hidden])) #cloud span{display:none}}

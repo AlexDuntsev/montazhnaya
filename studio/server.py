@@ -1,10 +1,10 @@
 """Mac only. No account keys are stored here. Range requests enable normal seeking in WebKit."""
 from reviewdb import *
-import library,batches,plistlib,references,revisions
+import library,batches,plistlib,references,revisions,updateguard
 import http.server,urllib.parse,socket,secrets,logging,mimetypes,threading,signal,traceback
 WEB=Path(__file__).parent/'web'
 PLIST=WEB.parent.parent.parent/'Info.plist' if WEB.parent.parent.name=='Resources' else WEB.parent/'Info.plist'
-VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.7'
+VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.8'
 PORT=int(os.environ.get('PITCH_PORT','48261'))
 HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
 TOKEN=secrets.token_urlsafe(27)
@@ -54,14 +54,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
    if path=='/api/reference' and self.headers.get_content_type()=='application/octet-stream':
     name=urllib.parse.unquote(self.headers.get('X-Reference-Name',''))
     length=int(self.headers.get('Content-Length','0'))
-    return self.send_data(references.upload(self.context().db,name,self.rfile,length))
+    with updateguard.mutation():return self.send_data(references.upload(self.context().db,name,self.rfile,length))
    if path not in ('/api/action','/api/library') or self.headers.get_content_type()!='application/json':return self.err(404,'Адрес не найден')
    length=int(self.headers.get('Content-Length','0'));require(0<length<524288,'Неверный размер сообщения')
    body=json.loads(self.rfile.read(length));require(isinstance(body,dict),'Неверный запрос')
-   if path=='/api/library':result=library.action(body)
+   lifecycle={'updateStatus':updateguard.status,'updatePrepare':updateguard.prepare,
+              'updateCancel':updateguard.release,'flushOnQuit':updateguard.flush}
+   if path=='/api/library' and body.get('action') in lifecycle:
+    result=lifecycle[body['action']]() or {}
    else:
-    ctx=self.context()
-    result=ctx.act(body)
+    with updateguard.mutation():
+     result=library.action(body) if path=='/api/library' else self.context().act(body)
    self.send_data(result)
   except Conflict as e:self.err(409,str(e))
   except (TypeError,ValueError,KeyError,OverflowError,sqlite3.IntegrityError):self.err(400,'Не удалось распознать комментарий')

@@ -20,11 +20,23 @@ const ordered=()=>sequence().map(id=>data.parts[id]).filter(Boolean);
 const number=id=>num(sequence().indexOf(id)+(data.generic?1:0));
 const team=id=>data.sections?.[id]||'';
 const lastV=p=>p.versions.find(x=>x.id===p.latest);
-function toast(t,ms=3400){clearTimeout(toastTimer);$('toast').textContent=t;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,ms)}
+function toast(t,ms=3400){clearTimeout(toastTimer);
+ const host=document.fullscreenElement===$('theater')?$('theater'):document.body;
+ if($('toast').parentNode!==host)host.append($('toast'));
+ $('toast').textContent=t;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,ms)}
 function modal(title,body){$('dialogbody').innerHTML='<div class="modalhead"><h2>'+esc(title)+'</h2><button class="icon" aria-label="Закрыть" id="close">'+icon('close')+'</button></div>'+body;$('close').onclick=closeModal;if(!$('dialog').open)$('dialog').showModal()}
 function closeModal(){if(!importing)$('dialog').close()}
 $('dialog').onclick=e=>{if(e.target===$('dialog')&&!importing)closeModal()};
 function confirmAction(title,text,label,action){modal(title,'<div class="msg">'+text+'<div class="row"><button id="no" class="secondary">Отмена</button><button id="yes" class="primary">'+esc(label)+'</button></div></div>');$('no').onclick=closeModal;$('yes').onclick=async()=>{if(!$('yes'))return;$('yes').disabled=true;closeModal();await action()}}
+function mayFollowLatest(previous, incoming){
+ // A newly delivered edition can replace an untouched preview, never a review in progress.
+ return previous?.latest===version.id&&incoming.latest!==version.id&&
+   !incoming.fork&&!incoming.owner?.loading&&!incoming.owner?.pending&&
+   v.paused&&!v.seeking&&!raw()&&(frame()===0||v.ended||fullEnd)&&
+   !pending&&!activity&&!importing&&!markHeld&&$('history').hidden&&!$('dialog').open&&
+   document.activeElement!==$('note')&&anchor===null&&end===null&&!rangeOpen&&
+   !$('note').value&&!refBusy()&&!draftRefs().length
+}
 async function refresh(force=false){
  if((refreshing&&!force)||standaloneLibrary)return;
  let index=++query;refreshing=true;
@@ -45,11 +57,22 @@ async function refresh(force=false){
   header();
   if(displayImport(s.import||{state:'ready'}))return;
   if(!data.parts[n])n=data.parts.find(x=>x.state==='ready')?.n??0;
-  let before=part?.latest;part=data.parts[n];
+  const previous=part;
+  part=data.parts[n];
   if(!version){if(!$('dialog').open)openPart(n,null,'film',null);else stamp='';return}
-  version=part.versions.find(x=>x.id===version.id)??lastV(part);
+  const playing=part.versions.find(x=>x.id===version.id);
+  const updated=previous?.latest!==part.latest;
+  if((!playing||updated&&mayFollowLatest(previous,part))&&lastV(part)){
+   // Load the movie and its own drafts together. Never re-label an old video element.
+   if($('dialog').open){stamp='';part=previous;return}
+   openPart(n);
+   toast('Открыта новая версия · '+version.label);
+   return
+  }
+  if(!playing){part=previous;stamp='';return}
+  version=playing;
   showLists();renderPart();
-  if(before!==part.latest)toast('Новая версия готова. Твой просмотр остался на месте.',5500)
+  if(updated&&version.id!==part.latest&&!part.fork)toast('Готова '+(lastV(part)?.label||'новая версия')+'. Сохранил место просмотра.',5500)
  }catch(e){if(!offline){offline=true;toast('Нет связи с приложением. Заметки остаются на этом Mac.',5000)}console.warn(e)}
  finally{if(index===query)refreshing=false}
 }
@@ -58,7 +81,7 @@ async function post(action,extras={},message='',success=null){
  try{
  let r=await fetch(route('/api/action'),{method:'POST',headers:{'Content-Type':'application/json','X-Pitch-Request':token},body:JSON.stringify({n,version:version.id,action,...extras})});
  let out=await r.json();if(!r.ok)throw Error(out.error||'Не удалось сохранить');
- if(success)success();if(message)toast(message);await refresh(true);return true;
+ if(success)success(out);if(message)toast(message);await refresh(true);return true;
  }catch(e){toast(e.message||'Не удалось сохранить. Повтори попытку.');return false}finally{pending=false}
 }
 function header(){
@@ -212,6 +235,7 @@ function saveDraft(){if(!version)return;let k=draftKey();if($('note').value||ran
 function restoreDraft(){let d=JSON.parse(localStorage.getItem(draftKey())||'{}');anchor=d.anchor??null;end=d.end??null;rangeOpen=!!d.rangeOpen;$('note').value=d.text||'';renderDraftRefs();syncForm()}
 function syncForm(){
  let open=!part.approved&&!version.archive;
+ $('cutMoment').disabled=!open||rangeOpen;
  $('compose').hidden=!open;$('save').disabled=!open||!$('note').value.trim()||rangeOpen||refBusy();
  $('pin').querySelector('b').textContent=tc(anchor??frame(),true)+(end!=null?' – '+tc(end-1,true):'');
  $('reset').style.visibility=anchor==null?'hidden':'visible';
@@ -236,6 +260,56 @@ $('save').onclick=async()=>{
  $('save').disabled=true;
  await post('save',{lane,at:a,until:end,text,nonce,refs:draftRefs()},'Сохранено в правки · '+tc(a,true),()=>{localStorage.removeItem(k);localStorage.removeItem(k+'-refs');if(k!==draftKey())return;renderDraftRefs();$('note').value='';$('note').blur();anchor=end=null;rangeOpen=false;$('notes').scrollTop=0;syncForm()});syncForm()
 };
+// A timecode locates the conversation. A normal draft goes through the editor
+// on submission, never through the exact-range cutter or straight to a render.
+const momentText='Удали из монтажа весь логический момент — подводку, речь, связанный вопрос, ответ и реакцию. Соседние темы сохрани.';
+let lastMoment=null;
+document.addEventListener('fullscreenchange',()=>{
+ const host=document.fullscreenElement===$('theater')?$('theater'):document.body;
+ if($('toast').parentNode!==host)host.append($('toast'));
+});
+function undoMoment(mark){
+ if(!mark.id)return;
+ const btn=document.createElement('button');
+ btn.id='undoMoment';btn.type='button';btn.textContent='Отменить';
+ btn.onclick=async()=>{
+  if(pending)return;
+  btn.disabled=true;
+  const ok=await post('discard',mark,'Правка снята');
+  if(ok)lastMoment=null;
+ };
+ $('toast').append(btn);
+}
+async function cutMoment(){
+ if(!version||pending||importing||standaloneLibrary||$('workspace').hidden||$('dialog').open||$('refPreview').open)return;
+ if(part.approved||version.archive){toast('Чтобы оставить правку, открой рабочую версию.');return}
+ if(rangeOpen){toast('Сначала отметь конец отрезка клавишей O.');return}
+ const at=end===null?frame():anchor,until=end;
+ if(!Number.isInteger(at)||at<0||at>=frames())return;
+ const mark={n,version:version.id},mode=lane,when=performance.now();
+ const same=z=>!z.author&&z.state==='draft'&&z.version===mark.version&&z.lane===mode&&z.at===at&&(z.until??null)===until&&z.text===momentText;
+ const existing=part.notes.find(same);
+ if(existing){toast('Эта правка уже есть · '+tc(at,true));undoMoment({...mark,id:existing.id});return}
+ const key=draftKey();
+ if(lastMoment?.key===key&&when-lastMoment.when<500&&v.paused===false&&Math.abs(lastMoment.at-at)<=30)return;
+ const nonce=crypto.randomUUID?.()||Date.now()+'-'+Math.random().toString(36).slice(2);
+ const emptyRange=until!==null&&!$('note').value&&!refBusy()&&!draftRefs().length;
+ $('cutMoment').disabled=true;
+ const ok=await post('save',{...mark,lane:mode,at,until,text:momentText,nonce},'',out=>{
+  mark.id=out.id;
+  lastMoment={key,when,at};
+  if(!version||draftKey()!==key)return;
+  if(emptyRange&&anchor===at&&end===until&&!$('note').value&&!refBusy()&&!draftRefs().length){
+   anchor=end=null;rangeOpen=false;syncForm();saveDraft()
+  }
+  $('notes').scrollTop=0;
+ });
+ if(version)syncForm();
+ if(!ok||!version||draftKey()!==key)return;
+ toast('Удаление в правках · '+tc(at,true),5200);
+ undoMoment(mark)
+}
+$('cutMoment').onclick=cutMoment;
 function drawMarkers(){
  $('marks').innerHTML=part.notes.filter(z=>!z.whole&&z.version===version.id&&z.lane===lane&&(!hideDone||z.state!=='done')).map(z=>'<button title="'+esc(tc(z.at,true)+' · '+z.text)+'" data-to="'+z.at+'" class="'+z.state+'" style="left:'+(100*z.at/Math.max(1,frames()-1))+'%"></button>').join('');
  $('marks').onclick=e=>{if(e.target.dataset.to)jump(+e.target.dataset.to)}
@@ -247,7 +321,7 @@ function renderNotes(){
  $('doneToggle').textContent=hideDone?'Все замечания':'Скрыть учтённые';
  $('notes').innerHTML=notes.map(z=>{
  let label=part.versions.find(x=>x.id===z.version)?.label||'',done=part.versions.find(x=>x.id===z.resolved)?.label||'';
- return '<article class="note '+z.state+'" data-note="'+z.id+'"><div class="row"><button class="stamp '+z.lane+'" data-action="seek">'+(z.whole?icon('stack')+'Весь фрагмент':icon('play')+tc(z.at,true))+(z.until?'–'+tc(z.until-1,true):'')+'</button><small>'+esc(label)+'</small><div class="grow"></div>'+(z.state==='draft'?'<button class="icon" data-action="amend" title="Изменить">'+icon('write')+'</button><button class="icon" data-action="discard" title="Убрать">'+icon('close')+'</button>':'')+'</div><p>'+esc(z.text)+'</p>'+noteDetails(z,done)+'</article>'}).join('')||
+ return '<article class="note '+z.state+'" data-note="'+z.id+'"><div class="row"><button class="stamp '+z.lane+'" data-action="seek">'+(z.whole?icon('stack')+'Весь фрагмент':icon('play')+tc(z.at,true))+(z.until?'–'+tc(z.until-1,true):'')+'</button><small>'+esc(label)+'</small><div class="grow"></div>'+(z.state==='draft'?'<button class="icon" data-action="amend" title="Изменить">'+icon('write')+'</button><button class="icon" data-action="discard" title="Убрать">'+icon('close')+'</button>':'')+'</div><p>'+esc(z.text)+'</p>'+noteDetails(z,done)+noteDispatch(part,z)+'</article>'}).join('')||
  '<div class="empty">'+icon(part.approved&&latest()?'ok':'chat')+'<h3>'+((version.archive||part.approved)&&!latest()?'Просмотр '+esc(version.label):part.approved?'Версия утверждена':count?'Все правки учтены':'Пока без замечаний')+'</h3><p>'+(version.archive?'Эта версия хранится в локальном архиве. Восстанови её, чтобы добавить правки и отправить копию команде.':part.approved&&!latest()?'Сейчас утверждена '+esc(lastV(part)?.label)+'. Этот монтаж можно восстановить как новую версию.':part.approved?'Эта версия войдёт в выпуск. Если нужны изменения, верни часть в работу.':'Нажми <kbd>C</kbd> во время просмотра, чтобы оставить комментарий к кадру.')+'</p></div>';
  const sent=part.notes.filter(z=>z.state==='sent').length,open=personalCount(part),j=part.jobs.find(x=>['edit','restore'].includes(x.kind)&&x.id&&x.state==='queued');
  let box='';
@@ -262,7 +336,6 @@ function renderNotes(){
   $('outbox').innerHTML=observerActions(part);
   bindTakeover(part);
   $('startHere').onclick=()=>enterEditor();
-  if($('chooseHere'))$('chooseHere').onclick=()=>enterEditor(true);
   if($('suggest'))$('suggest').onclick=()=>post('suggest',{},'Замечания для команды сохранены. Монтаж не запущен.');
   return
  }
@@ -278,7 +351,6 @@ function renderNotes(){
   const quick=received&&ownSelection(part);
   box=progressCard(part)+box;
   if(quick)box+='<button class="send" id="startDelivered">Запустить монтаж · '+quick.length+'</button>';
-  if(received)box+='<button class="'+(open||quick?'linkbtn':'send')+'" id="receivedHere">'+(quick?'Выбрать отдельные правки':'Выбрать правки команды · '+received)+'</button>';
   if(j)box+='<button class="linkbtn" id="cancelJob">'+icon('undo')+'Вернуть из очереди</button>';
   if(!latest())box+='<p>Для отправки открой последнюю версию. Таймкоды этой версии сохранятся.</p>';
   if(open)box+='<button id="submit" class="send" '+(!latest()?'disabled':'')+'>'+icon('send')+'Отправить на правку · '+open+'</button>';
@@ -291,7 +363,6 @@ function renderNotes(){
   const target=part,selection=ownSelection(target);
   $('startDelivered').onclick=()=>dispatchHere(target,selection)
  }
- if($('receivedHere'))$('receivedHere').onclick=()=>teamInbox(part.n);
  if($('submit'))$('submit').onclick=()=>send(false);
  if($('submitApprove'))$('submitApprove').onclick=()=>send(true);
  if($('reopen'))$('reopen').onclick=reopen;
@@ -302,6 +373,8 @@ function renderNotes(){
 }
 $('notes').onclick=e=>{
  let b=e.target.closest('button[data-action]');if(!b)return;let z=part.notes.find(q=>q.id===+b.closest('[data-note]').dataset.note);
+ if(!z)return;
+ if(b.dataset.action==='dispatch')return dispatchNote(part,z);
  if(b.dataset.action==='seek')return openNote(z);
  if(b.dataset.action==='ref')return showReference(z.refs[+b.dataset.ref]);
  if(b.dataset.action==='discard')return confirmAction('Снять замечание?','<p>'+esc(z.text)+'</p>','Снять',()=>post('discard',{version:z.version,id:z.id},'Замечание снято'));
@@ -340,12 +413,16 @@ function overview(active){
  document.querySelectorAll('.itemlink').forEach(b=>b.onclick=()=>{openPart(+b.dataset.n);setTab(active)})
 }
 $('workers').onclick=()=>overview(true);$('progress').onclick=()=>overview(false);
-$('keys').onclick=()=>modal('Горячие клавиши','<div class="msg">'+[['Создать проект','⌘','N'],['Открыть проект','⌘','O'],['Воспроизвести или остановить','Пробел'],['На один кадр','←','→'],['На пять секунд','Shift','← / →'],['Комментарий к кадру','C'],['Начало и конец отрезка','I','O'],['Перейти к тому же моменту','R'],['Развернуть слайд в исходнике','S'],['Развернуть сетку Zoom','Z'],['Звук','M'],['Весь экран','F'],['Сохранить правку','Enter'],['Новая строка','Shift','Enter']].map(([t,...k])=>'<div class="keyrow"><span>'+t+'</span>'+k.map(x=>'<kbd>'+x+'</kbd>').join('')+'</div>').join('')+'</div>');
+$('keys').onclick=()=>modal('Горячие клавиши','<div class="msg">'+[['Создать проект','⌘','N'],['Открыть проект','⌘','O'],['Воспроизвести или остановить','Пробел'],['На один кадр','←','→'],['На пять секунд','Shift','← / →'],['Комментарий к кадру','C'],['Удалить логический момент','X / Ч'],['Начало и конец отрезка','I','O'],['Перейти к тому же моменту','R'],['Развернуть слайд в исходнике','S'],['Развернуть сетку Zoom','Z'],['Звук','M'],['Весь экран','F'],['Сохранить правку','Enter'],['Новая строка','Shift','Enter']].map(([t,...k])=>'<div class="keyrow"><span>'+t+'</span>'+k.map(x=>'<kbd>'+x+'</kbd>').join('')+'</div>').join('')+'</div>');
 function comment(){if(!version)return;if(version.archive){toast('Для правок сначала восстанови архивную версию.');return}if(part.approved){toast('Утверждено. Чтобы добавить правки, верни фрагмент в работу.');return}if(document.fullscreenElement)document.exitFullscreen();setTab(false);if(!$('note').value&&!rangeOpen)setPoint();$('note').focus()}
 document.addEventListener('keydown',e=>{
  if($('refPreview').open)return;
  if(e.key==='Escape'){if(!$('dialog').open&&$('viewport').dataset.view){focusPicture();e.preventDefault();return}menus();$('mask').click();return}
- if(e.ctrlKey||e.altKey||e.metaKey||!version||$('dialog').open||e.target.matches('input:not([type=range]),textarea,select'))return;
+ if(e.ctrlKey||e.altKey||e.metaKey||!version||$('dialog').open||e.target.matches?.('input:not([type=range]),textarea,select'))return;
+ if(e.code==='KeyX'||(!e.code&&['x','ч'].includes(e.key?.toLowerCase()))){
+  if(e.shiftKey||e.defaultPrevented||e.isComposing||e.target.isContentEditable||$('workspace').hidden)return;
+  e.preventDefault();if(!e.repeat)cutMoment();return
+ }
  const k=e.code,keys={Space:toggle,KeyC:comment,KeyI:startRange,KeyO:endRange,KeyM:()=>$('mute').click(),KeyF:()=>$('full').click(),KeyR:()=>$('link').click(),KeyS:()=>focusPicture('slide'),KeyZ:()=>focusPicture('grid'),ArrowLeft:()=>jump(frame()-(e.shiftKey?150:1)),ArrowRight:()=>jump(frame()+(e.shiftKey?150:1)),Slash:()=>$('keys').click()};
  if(keys[k]){e.preventDefault();keys[k]()}
 });

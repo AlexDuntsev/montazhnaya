@@ -49,6 +49,8 @@ class Context:
    self.importing=IMPORTS.submit(self.project.prepare,self.jobs)
  def snapshot(self):
   d=self.db.snapshot()
+  import accent,humor
+  if accent.available(self.db):d['localHumor']=humor.enabled(self.db)
   if self.team:
    d['cloud']=self.team.status()
    if self.peer:collaboration.peer_status(self.db,d)
@@ -64,7 +66,12 @@ class Context:
  def act(self,body):
   try:
    action=body.get('action')
-   if action in ('animate','restoreVersion','returnToWork'):
+   if action=='humorAdvisor':
+    import accent,humor
+    require(accent.available(self.db) and type(body.get('enable')) is bool,'Выбери проект на T9.')
+    self.db.atomic_json(self.db.SUPPORT/'Локальный редактор.json',dict(root=str(self.db.ROOT),humor=humor.MODEL if body['enable'] else ''))
+    return {'enabled':humor.enabled(self.db)}
+   if action in ('animate','restoreVersion','returnToWork','accentPass'):
     import revisions
     return revisions.action(self,body)
    if action=='guide':return styleguide.save(self,body)

@@ -21,9 +21,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.7</string>
+	<string>0.1.8</string>
 	<key>CFBundleVersion</key>
-	<string>11</string>
+	<string>12</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSMultipleInstancesProhibited</key>
@@ -43,5 +43,25 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Монтажная · Для работы с видео на этом Mac</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/AlexDuntsev/montazhnaya/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>JFy6+jHp9eJ7XmIlDwwJEvz2NBk+pl6gxUlMDQErO2E=</string>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SUSignedFeedFailureExpirationInterval</key>
+	<integer>0</integer>
+	<key>SUEnableAutomaticChecks</key>
+	<false/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUSendProfileInfo</key>
+	<false/>
+	<key>SUShowReleaseNotes</key>
+	<true/>
 </dict>
 </plist>

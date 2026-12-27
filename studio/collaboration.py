@@ -11,6 +11,7 @@ import time
 import uuid
 
 import driveio as io
+import syncstate
 import providers
 import batches
 import ownership
@@ -123,7 +124,7 @@ def project_info(db, config):
                            order=db.sequence(),generic=db.GENERIC))
 
 
-def packet(db, config, cache, covers=False):
+def packet(db, config, cache, covers=False, captured=None):
     """No sqlite files, absolute paths, account data, provider IDs, CLI text or drafts."""
     public = project_info(db,config)
     order = public['order']
@@ -131,6 +132,8 @@ def packet(db, config, cache, covers=False):
     files = []
     public['covers']={}
     with db.tx() as c:
+        if captured is not None:
+            captured.append(syncstate.generation(c,config))
         for index,n in enumerate(order):
             p = db.get(c,n)
             require(p['latest'],'Сначала дождитесь подготовки всех частей.')
@@ -393,7 +396,7 @@ def remember_approvals(c,doc):
                   (valid_int(v['stamp'],10**16),pub['n'],v['film']['sha'],pub['n']))
 
 
-def apply_state(db,config,doc,has_operations=False):
+def apply_state(db,config,doc,has_operations=False,checkpoint=None):
     verify_doc(doc)
     require(doc['id']==config['id'] and len(doc['parts'])==len(db.sequence()),
             'Подключена другая папка. Проект сохранён.')
@@ -444,6 +447,9 @@ def apply_state(db,config,doc,has_operations=False):
                        state,done['id'] if done else None,int(r.get('whole')==1)))
             if saved.rowcount:
                 references.import_fields(c,r,nonce,v['id'])
+        if checkpoint is not None:
+            cursor,digest=checkpoint
+            syncstate.receipt(c,config,doc,cursor,digest,digest)
     atomic_json(db.DATA/'peer-state.json',doc)
 
 
@@ -516,7 +522,14 @@ class Sync:
         self.wake=threading.Event()
         self.cycle=threading.Lock()
         self.path=db.DATA/'sync-state.json'
-        self.state=load(self.path) if self.path.is_file() else {}
+        try:
+            self.state=load(self.path) if self.path.is_file() else {}
+            if not isinstance(self.state,dict):self.state={}
+        except (ValueError,OSError):
+            self.state={}  # Checkpoints in SQLite survive a lost file cache.
+        if self.state.get('project',cfg['id'])!=cfg['id']:
+            self.state={}
+        self.state['project']=cfg['id']
         self.cache=self.state.setdefault('cache',{})
         self.sent=self.state.setdefault('files',{})
         self.activity=''
@@ -524,6 +537,12 @@ class Sync:
         self.remote=io.Drive(cfg['folder']) if cfg.get('folder') else None
         self.media_locks=collections.defaultdict(threading.Lock)
         self.status_lock=threading.RLock()
+        self.transfer=None
+        self.last_audit=0
+        self.stopping=False
+        self.updating=False
+        self.last_cycle=0
+        syncstate.install(self)
         ctx.team=self
 
     def start(self):
@@ -532,16 +551,19 @@ class Sync:
             t.start()
 
     def loop(self):
-        while self.ctx.team is self:
+        failures=0
+        while self.ctx.team is self and not self.stopping:
             self.wake.clear()
             if not self.cfg['paused']:
                 try:
                     self.sync()
-                except Exception as exc:
-                    self.failed(exc)
-            self.wake.wait(24 if not self.issue else 65)
+                except Exception:
+                    pass  # sync() recorded a failed attempt and retained all queued data.
+            failures=min(failures+1,5) if self.issue else 0
+            self.wake.wait((8,16,32,65,120)[failures-1] if failures else 20)
 
     def failed(self,exc):
+        self.verified=False
         self.activity=''
         self.issue=(str(exc) if isinstance(exc,(Conflict,self.db.Conflict))
                     else 'Не удалось прочитать данные проекта. Копии на Mac сохранены.')
@@ -550,7 +572,15 @@ class Sync:
 
     def status(self):
         auth=bool(self.cfg.get('mirror') or io.login_status()['authorized'])
+        queued=syncstate.pending(self)
+        fresh=bool(self.last_cycle and time.monotonic()-self.last_cycle<90)
         return dict(role=self.cfg['role'],name=self.cfg['name'],paused=self.cfg['paused'],
+                    queued=queued,verified=bool(fresh and auth and self.verified and not queued and
+                        not self.issue and not self.cfg['paused'] and not self.activity),
+                    matched=syncstate.matches(self),transfer=self.transfer,fresh=fresh,
+                    target='drive' if self.cfg.get('folder') else 'folder',
+                    head=(self.state.get('head') or self.state.get('hash') or '')[:12],
+                    published=self.state.get('published'),cursor=self.state.get('counter',0),
                     link=io.url_for(self.cfg),ready=bool(self.state.get('ready')),
                     last=self.state.get('last'),pending=self.activity,error=self.issue,
                     authorized=auth,
@@ -564,19 +594,56 @@ class Sync:
             return
         try:
             self.issue=''
-            if self.cfg['paused']:
+            if self.cfg['paused'] or self.stopping or self.updating:
+                self.verified=False
                 return
+            self.transfer=None
             self.activity='Проверяю обновления'
+            self.check_media=self.audit or time.monotonic()-self.last_audit>=300
+            self.audit=False
             remote=self.remote or io.storage(self.cfg)
             if self.peer:
                 self.pull(remote)
             else:
                 self.share(remote)
-            self.state.update(last=now(),ready=True)
+            syncstate.checked(self)
+            if self.verified:
+                self.last_cycle=time.monotonic()
+                if self.check_media:self.last_audit=self.last_cycle
+            elif self.check_media:
+                self.audit=True
             self.persist()
+        except Exception as exc:
+            self.failed(exc)
+            self.audit=True
+            raise
         finally:
             self.activity=''
+            if not self.issue:self.transfer=None
             self.cycle.release()
+
+    def upload_video(self,remote,n,v,lane,meta,path):
+        key='Видео/'+meta['name']
+        index=1 if lane=='film' else 2
+        total=2 if v['raw_frames'] else 1
+        detail=dict(n=n,v=v['v'],lane=lane,index=index,total=total,size=meta['size'])
+        label='монтаж' if lane=='film' else 'исходник'
+        title=self.db.title(n)
+        self.transfer=dict(detail,step='upload')
+        self.activity=f'Загружаю {label} · {title} · {index}/{total}'
+        def verifying(name):
+            if name==key:
+                self.transfer=dict(detail,step='verify')
+                self.activity=f'Сверяю {label} · {title} · {index}/{total}'
+        if isinstance(remote,io.Drive):remote.on_verify=verifying
+        try:
+            remote.put(key,path,meta['sha'])
+        finally:
+            if isinstance(remote,io.Drive):remote.on_verify=None
+        self.sent[meta['name']]=meta['sha']
+        self.persist()
+        self.transfer=dict(detail,step='publish')
+        self.activity='Публикую версию · '+title
 
     def suggestions(self,remote,rows):
         """Receive submitted notes on every Mac, independently of the publisher."""
@@ -600,37 +667,70 @@ class Sync:
         first=not self.state.get('ready')
         if first:
             remote.prepare()
+        if syncstate.deliver(self,remote):
+            first=False
         if not first:
             rows=remote.listing('Сессии')
+            history=syncstate.sequence(rows,HEAD)
+            cursor=self.state.get('counter') or 0
+            tip=self.state.get('head') or self.state.get('hash')
+            if cursor:
+                require(history and history[-1][:2]==(cursor,tip),
+                        'История на Диске не совпала с основной. Сохранил локальные изменения, повторю проверку.')
+            else:
+                require(not history,'На Диске уже есть более новый снимок. Проверь основной Mac.')
+            if self.check_media:
+                if cursor:
+                    latest=remote.read(syncstate.filename(cursor,tip),tip)
+                else:
+                    latest=remote.read(io.ROOT,self.state.get('head') or '')
+                require(verify_doc(latest)['id']==self.cfg['id'],'Общая папка относится к другому проекту.')
+                if self.persisted_cursor() is None:
+                    # Import a confirmed legacy cursor only after checking Drive.
+                    digest=io.digest(io.encode(latest))
+                    with db.tx(True) as c:
+                        syncstate.receipt(c,self.cfg,latest,cursor,digest,self.state.get('hash') or digest,0)
+                    syncstate.restore(self,latest,cursor,digest,self.state.get('hash') or digest)
             styleguide.exchange(self,remote,rows)
             rows=branches.exchange(self,remote,rows) or rows
             ownership.inbound(self,remote,rows)
             self.suggestions(remote,rows)
         if not first and not self.issue:
             branches.close_requested(self)
-        doc,files=packet(db,self.cfg,self.cache,covers=first)
+        captured=[]
+        doc,files=packet(db,self.cfg,self.cache,covers=first,captured=captured)
+        if self.check_media and not first:
+            for name in syncstate.audit_files(remote,doc,repair=True):
+                self.sent.pop(name,None)
         references.send(db,remote,doc['notes'],self)
-        for i,(meta,path) in enumerate(files):
+        mapping={entry['name']:(p['n'],p['version'],lane) for p in doc['parts']
+                 for lane in ('film','raw') if (entry:=p['version'].get(lane))}
+        for meta,path in files:
             if self.cfg['paused']:
                 raise Conflict('Передача приостановлена.')
             if self.sent.get(meta['name'])==meta['sha']:
                 continue
-            self.activity=f'Файл {i+1} из {len(files)} · {meta["name"].split(" · ")[1]}'
-            remote.put('Видео/'+meta['name'],path,meta['sha'])
-            self.sent[meta['name']]=meta['sha']
-            self.persist()
+            self.upload_video(remote,*mapping[meta['name']],meta,path)
+        # Posters in the bootstrap file are not part of the incremental state.
+        normalized=json.loads(io.encode(doc)) if first else doc
         if first:
-            remote.write(io.ROOT,doc)
-            styleguide.exchange(self,remote,{})
-            for p in doc['parts']:
+            for p in normalized['parts']:
                 p['version'].pop('cover',None)
-        checksum=io.digest(io.encode(doc))
-        if not first and self.state.get('hash')!=checksum:
-            counter=max(self.state.get('counter',0)+1,now())
-            self.activity='Передаю изменения'
-            remote.write(f'Сессии/state-{counter:016}-{checksum}.json',doc)
-            self.state['counter']=counter
-        self.state.update(hash=checksum,readyParts={str(p['n']):p['version']['v'] for p in doc['parts']})
+        checksum=io.digest(io.encode(normalized))
+        if first or self.state.get('hash')!=checksum:
+            syncstate.enqueue(self,doc,checksum,captured[0])
+            syncstate.deliver(self,remote)
+        else:
+            syncstate.confirm(self,captured[0])
+        if first:
+            styleguide.exchange(self,remote,{})
+        with db.tx() as c:
+            if syncstate.generation(c,self.cfg)!=captured[0]:
+                self.wake.set()
+
+    def persisted_cursor(self):
+        with self.db.tx() as c:
+            return c.execute('SELECT cursor FROM drive_checkpoint WHERE project=?',(self.cfg['id'],)).fetchone()[0]
 
     def previous_states(self,remote,history,last):
         """Recover interrupted imports and the skipped tail on 0.1.2 peers."""
@@ -638,6 +738,9 @@ class Sync:
         try:
             saved=verify_doc(load(path))
             require(saved['id']==self.cfg['id'],'Локальная копия другого проекта.')
+            if last:
+                require(any(t==last and d==io.digest(io.encode(saved)) for t,d,_ in history),
+                        'Обновляю копию снимка на этом Mac.')
         except (OSError,ValueError,TypeError,KeyError,AttributeError,Conflict):
             saved=None
         if not last:
@@ -646,7 +749,7 @@ class Sync:
             return
         with self.db.tx() as c:
             branched=bool(one(c,"SELECT 1 FROM streams WHERE json_extract(seed,'$.parallel') IS NULL AND json_extract(seed,'$.resumeOf') IS NULL"))
-        if saved and (not branched or any(p.get('stream') for p in saved['parts'])):
+        if saved and self.persisted_cursor()==last and (not branched or any(p.get('stream') for p in saved['parts'])):
             return
 
         # Older clients saved the cursor and document but ignored media and
@@ -671,8 +774,25 @@ class Sync:
         db=self.db
         rows=remote.listing('Сессии')
         last=self.state.get('counter',0)
-        history=sorted((int(m[1]),m[2],name) for name in rows if (m:=HEAD.fullmatch(name))
-                       and rows[name]<=io.LIMIT)
+        history=syncstate.sequence(rows,HEAD)
+        indexed={stamp:digest for stamp,digest,_ in history}
+        tip=self.state.get('head')
+        if last:
+            require(last in indexed and (not tip or indexed[last]==tip or
+                    self.state.get('counter')!=self.persisted_cursor()),
+                    'Последний снимок ещё не виден на Диске. Сохранена локальная версия.')
+        if self.check_media and not any(stamp>last for stamp in indexed):
+            cache=remote.read(syncstate.filename(last,indexed.get(last,'')),indexed.get(last) or tip or '')
+            require(verify_doc(cache)['id']==self.cfg['id'],'Общая папка относится к другому проекту.')
+            syncstate.audit_files(remote,cache)
+            if self.persisted_cursor() is None:
+                # The old peer-state.json is only a cache. Re-read the tip
+                # before attaching the new transaction receipt to legacy data.
+                digest=io.digest(io.encode(cache))
+                if (self.db.DATA/'peer-state.json').exists() and load(self.db.DATA/'peer-state.json')==cache:
+                    with db.tx(True) as c:
+                        syncstate.receipt(c,self.cfg,cache,last,digest,digest)
+                    syncstate.restore(self,cache,last,digest,digest)
         has_operations=any(name.startswith('branch-') and branches.ENTRY.fullmatch(name) for name in rows)
         def snapshots():
             yield from self.previous_states(remote,history,last)
@@ -681,17 +801,25 @@ class Sync:
                     yield stamp,remote.read('Сессии/'+name,digest)
 
         blocked=None
+        previous=last
+        prior_hash=indexed.get(last) or tip
         for stamp,msg in snapshots():
+            digest=indexed.get(stamp) or io.digest(io.encode(msg))
+            if stamp>last:
+                syncstate.verify_link(msg,stamp,digest,previous,prior_hash)
+                previous,prior_hash=stamp,digest
+            if history and stamp==history[-1][0]:
+                syncstate.audit_files(remote,msg)
             try:
-                apply_state(db,self.cfg,msg,has_operations)
+                apply_state(db,self.cfg,msg,has_operations,checkpoint=(stamp,digest))
             except ActiveBranches as error:
                 # A later publisher upgrade may already be in this listing.
                 # Do not advance past an incompatible tip or send a stale edit.
                 blocked=error
                 continue
             blocked=None
-            self.state['counter']=stamp
-            self.state['readyParts']={str(p['n']):p['version']['v'] for p in msg['parts']}
+            syncstate.restore(self,msg,stamp,digest,digest)
+            self.state['published']=now()
             self.persist()
         if blocked:
             raise blocked
@@ -733,6 +861,8 @@ class Sync:
                 c.execute("INSERT OR REPLACE INTO preferences VALUES('actor',?)",(self.cfg['name'],))
         if 'pause' in body:
             self.cfg['paused']=body['pause'] is True
+        self.audit=True
+        self.verified=False
         atomic_json(self.db.DATA/SETTINGS,self.cfg)
         self.wake.set()
         return self.status()
@@ -767,9 +897,10 @@ def join(library,connection,name):
             ctx=library.Context(key,library.STARTED)
             peer=dict(connection,id=doc['id'],name=author(name),role='peer',device=uuid.uuid4().hex,paused=False)
             sync=Sync(ctx,peer)
-            apply_state(ctx.db,peer,doc)
+            digest=io.digest(io.encode(doc))
+            apply_state(ctx.db,peer,doc,checkpoint=(0,digest))
             atomic_json(ctx.db.DATA/SETTINGS,peer)
-            sync.state.update(ready=True,readyParts={str(p['n']):p['version']['v'] for p in doc['parts']})
+            syncstate.restore(sync,doc,0,digest,digest)
             sync.persist()
         except BaseException:
             (root/'project.json').rename(root/'incomplete.json')

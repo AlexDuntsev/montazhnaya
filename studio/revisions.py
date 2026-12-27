@@ -130,19 +130,25 @@ def action(ctx,body):
         require(v['v']>0 and v['sha'],'Сначала подготовь первую версию.')
         if kind=='returnToWork':
             require(p['approved']==v['id'],'Часть уже в работе.')
-        elif kind=='restoreVersion':
+        elif kind in ('restoreVersion','accentPass'):
             src=body.get('source')
-            require(type(src) is int and src!=v['id'],'Выбери предыдущую версию.')
+            require(type(src) is int and (kind=='accentPass' or src!=v['id']),'Выбери предыдущую версию.')
             old=db.version(c,n,src)
             require(old['v']>0 and old['sha'] and old['first']==0,'Выбери готовую версию.')
             require(body.get('approved')==p['approved'],'Статус изменился. Проверь утверждение.')
             spec=dict(source=src)
             title='Восстанавливаю '+old['label']+' в новой версии'
+            if kind=='accentPass':
+                import accent
+                require(src==v['id'],'Получен более свежий монтаж. Обнови разметку по последней версии.')
+                require(not ctx.peer and not db.GENERIC,'Только на основном T9.')
+                spec['digest']=accent.read(db,n,old)[0]
+                title='Zoom, подсказки и выборочные акценты · '+old['label']
         else:
             require(kind=='animate' and not p['approved'],'Сначала верни часть в работу.')
             spec=animation(body.get('animation'),v['frames'])
             title='Добавляю анимацию «'+EFFECTS[spec['effect']]+'»'
-        defer=kind=='restoreVersion' and bool(p['approved'])
+        defer=kind in ('restoreVersion','accentPass') and bool(p['approved'])
         if defer:
             # Approval stays in place until the new film and both chapters
             # have passed verification. No grant or commit is sent on failure.
@@ -173,7 +179,7 @@ def commit_restore(db,c,j,p):
     import library
     n=j['n']
     op=operation(c,j)
-    require(op and op['kind']=='restoreVersion' and p['latest']==p['approved']==j['version']
+    require(op and op['kind'] in ('restoreVersion','accentPass') and p['latest']==p['approved']==j['version']
             and not one(c,"SELECT 1 FROM jobs WHERE state='running' AND kind='merge'"),
             'Утверждение изменилось. Проверь актуальную версию.')
     v=db.version(c,n,j['version'])
@@ -204,6 +210,9 @@ def filter_graph(spec):
 
 def render(db,worker,j,v,work,op):
     n=j['n']
+    if op['kind']=='accentPass':
+        import accent
+        return accent.render(db,worker,j,v,work,op)
     restore=op['kind']=='restoreVersion'
     spec=json.loads(op['spec'])
     with db.tx() as c:

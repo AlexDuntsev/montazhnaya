@@ -19,6 +19,9 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
     let base=URL(string:"http://127.0.0.1:48261")!
     var connected=false
     var shuttingDown=false
+    lazy var releases=ReleaseController(self)
+    var preparedForQuit=false
+    var finishing=false
     func applicationDidFinishLaunching(_ notification:Notification){
         try? fm.createDirectory(at:support,withIntermediateDirectories:true)
         buildMenu()
@@ -43,6 +46,12 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         startEngine()
     }
     func startEngine(){
+        if project.path.hasPrefix("/Volumes/") {
+            guard fm.fileExists(atPath:project.appendingPathComponent(".work/review/review.sqlite3").path) else {
+                fail("Не вижу проект на внешнем диске. Подключи диск, разреши «Монтажной» доступ к съёмным томам и открой приложение снова.")
+                return
+            }
+        }
         let runtime=assets.appendingPathComponent("runtime")
         let studio=assets.appendingPathComponent("studio")
         let p=Process()
@@ -107,8 +116,9 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
                 guard let self=self,!self.shuttingDown else{return}
                 if let d=data,let j=try? JSONSerialization.jsonObject(with:d)as? [String:Any],(j["app"] as? String)=="pitch-review",(j["revision"] as? Int)==3,self.engine?.isRunning==true{
                     self.connected=true
+                    self.releases.start()
                     self.view.load(URLRequest(url:self.base))
-                }else if attempt<80 && self.engine?.isRunning==true {
+                }else if attempt<2400 && self.engine?.isRunning==true {
                     DispatchQueue.main.asyncAfter(deadline:.now()+0.12){self.waitForEngine(attempt+1)}
                 }else {self.fail("Не удалось запустить локальную монтажную. Откройте журнал, чтобы увидеть причину.")}
             }
@@ -169,7 +179,23 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         }
         animationWindow?.makeKeyAndOrderFront(nil)
     }
-    func applicationWillTerminate(_ notification:Notification){shuttingDown=true;if engine?.isRunning==true{engine?.terminate()}}
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        if preparedForQuit || !connected || engine?.isRunning != true{return .terminateNow}
+        if finishing{return .terminateLater}
+        finishing=true
+        let finish={ [weak self] in
+            guard let self=self,!self.preparedForQuit else{return}
+            self.preparedForQuit=true
+            sender.reply(toApplicationShouldTerminate:true)
+        }
+        view.callAsyncJavaScript("if(window.studioBeforeQuit)await window.studioBeforeQuit();",arguments:[:],in:nil,in:.page){_ in finish()}
+        DispatchQueue.main.asyncAfter(deadline:.now()+5,execute:finish)
+        return .terminateLater
+    }
+    func applicationWillTerminate(_ notification:Notification){
+        shuttingDown=true
+        if let p=engine,p.isRunning{p.terminate()}
+    }
     func js(_ script:String){view.evaluateJavaScript(script,completionHandler:nil)}
     func send(_ payload:[String:Any]){
         guard let b=try? JSONSerialization.data(withJSONObject:payload),let s=String(data:b,encoding:.utf8)else{return}
@@ -211,6 +237,11 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
     func userContentController(_ userContentController:WKUserContentController,didReceive message:WKScriptMessage){
         guard message.frameInfo.isMainFrame,message.frameInfo.securityOrigin.host=="127.0.0.1",message.frameInfo.securityOrigin.port==48261,let m=message.body as? [String:Any]else{return}
         switch m["action"] as? String{
+        case "releaseInfo","probeRelease","installRelease":
+            guard message.webView===view,let action=m["action"] as? String else{return}
+            if action=="releaseInfo"{releases.publish()}
+            else if action=="probeRelease"{releases.check(manual:true)}
+            else{releases.install()}
         case "animations":
             guard message.webView===view else{return}
             openAnimations(m)
@@ -282,7 +313,7 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
     }
     func reveal(subdir:String?=nil){
         let key=projectID(),desk=fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop",isDirectory:true)
-        var folder=desk.appendingPathComponent("Питч вслепую")
+        var folder=project.path.hasPrefix("/Volumes/T9/") ? project.appendingPathComponent("Просмотр") : desk.appendingPathComponent("Питч вслепую")
         if !key.isEmpty{
             let path=support.appendingPathComponent("Проекты/\(key)/project.json")
             guard let d=try? Data(contentsOf:path),let j=try? JSONSerialization.jsonObject(with:d) as? [String:Any],
@@ -304,12 +335,18 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
     @objc func addNote(){js("if(typeof comment=='function')comment()")}
     @objc func play(){js("if(typeof toggle=='function')toggle()")}
     @objc func refresh(){view.reload()}
+    @objc func checkRelease(){releases.check(manual:true)}
+    func applicationDidBecomeActive(_ notification:Notification){
+        if connected{releases.checkIfDue()}
+    }
     func buildMenu(){
         let bar=NSMenu()
         func menu(_ label:String)->NSMenu {let item=NSMenuItem();bar.addItem(item);let m=NSMenu(title:label);item.submenu=m;return m}
         func add(_ m:NSMenu,_ title:String,_ action:Selector,_ key:String="",_ own:Bool=false){let item=m.addItem(withTitle:title,action:action,keyEquivalent:key);if own{item.target=self}}
         let app=menu(appName)
         add(app,"О программе «Монтажная»",#selector(NSApplication.orderFrontStandardAboutPanel(_:)));app.addItem(.separator())
+        add(app,"Проверить обновления…",#selector(checkRelease),"",true)
+        app.addItem(.separator())
         add(app,"Скрыть «Монтажную»",#selector(NSApplication.hide(_:)),"h")
         add(app,"Завершить «Монтажную»",#selector(NSApplication.terminate(_:)),"q")
         let file=menu("Проект")

@@ -16,7 +16,7 @@ function editor(legacy=false){
   panel(title,body){get('dialogbody').innerHTML=body;get('dialog').open=true}});
  w.latest=()=>true;
  w.tc=x=>String(x);
- w.eval(fs.readFileSync('studio/web/team.js','utf8')+'\nObject.assign(window,{updateTeam:teamHeader,observerActions,teamInbox,takeoverRow,bindTakeover,enterEditor,progressCard:typeof progressCard==="function"?progressCard:null});');
+ w.eval(fs.readFileSync('studio/web/team.js','utf8')+'\nObject.assign(window,{delivery:{labelOwner,transferStatus},updateTeam:teamHeader,observerActions,noteDispatch,dispatchNote,takeoverRow,bindTakeover,enterEditor,progressCard:typeof progressCard==="function"?progressCard:null});');
  w.updateTeam();
  return {w,get,dom};
 }
@@ -98,7 +98,7 @@ test('team mode exposes separate counts and searches the current editor by name'
  assert.equal(get('assignList').querySelector('input').dataset.number,'2');
 });
 
-test('the editor distinguishes running edits from sending feedback and isolates the current part',t=>{
+test('the editor distinguishes running edits from sending feedback and isolates the current part',async t=>{
  const {w,get,dom}=editor(true); t.after(()=>dom.window.close());
  w.part.notes=[{state:'draft',id:1,version:1,text:'Стук'}];
  get('outbox').innerHTML=w.observerActions(w.part);
@@ -112,15 +112,23 @@ test('the editor distinguishes running edits from sending feedback and isolates 
  w.part.notes.shift();
  w.part.notes[0].state='delivered';
  get('outbox').innerHTML=w.observerActions(w.part);
- assert.match(get('startHere').textContent,/правки/i);
+ assert.match(get('startHere').textContent,/Взять в работу/i);
  assert.equal(get('suggest'),null);
+ assert.equal(get('inbox'),null);
+ assert.equal(get('chooseHere'),null);
  for(const p of w.data.parts)p.owner.mine=true;
- w.teamInbox(0);
- assert.equal(get('dialogbody').querySelectorAll('.incomingLine').length,1);
- assert.match(get('dialogbody').textContent,/Интро/);
- assert.doesNotMatch(get('dialogbody').textContent,/Финал/);
- get('incomingAll').click();
- assert.match(get('sendSelected').textContent,/1$/);
+ const z=w.part.notes[0],calls=[];
+ w.post=async(...args)=>{calls.push(args);return true};w.setTab=()=>{};
+ assert.match(w.noteDispatch(w.part,z),/В монтаж/);
+ await w.dispatchNote(w.part,w.data.parts[1].notes[0]);
+ assert.equal(calls.length,0);
+ await w.dispatchNote(w.part,z);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0][0],'dispatch');
+ assert.equal(calls[0][1].selection.length,1);
+ assert.equal(calls[0][1].selection[0].id,z.id);
+ z.version=0;assert.match(w.noteDispatch(w.part,z),/Применить к v01/);
+ w.part.approved=1;assert.equal(w.noteDispatch(w.part,z),'');
 });
 
 test('takeover sits inside feedback for an occupied part and only changes its assignment',async t=>{
@@ -169,7 +177,7 @@ test('takeover sits inside feedback for an occupied part and only changes its as
  assert.equal(calls.length,1);
 });
 
-test('one click on a free part opens only its incoming notes after a fresh assignment',async t=>{
+test('claiming a part never opens a team dialog or runs another author’s notes',async t=>{
  const {w,get,dom}=editor(); t.after(()=>dom.window.close());
  w.version={id:1};
  for(const p of w.data.parts){
@@ -187,9 +195,9 @@ test('one click on a free part opens only its incoming notes after a fresh assig
  };
  await w.enterEditor();
  assert.deepEqual(calls,['assignment']);
- assert.equal(get('dialogbody').querySelectorAll('.incomingLine').length,1);
- assert.match(get('dialogbody').textContent,/Интро/);
- assert.equal(get('sendSelected').disabled,true);
+ assert.equal(get('dialog').open,false);
+ assert.equal(w.part.notes.length,1);
+ assert.equal(get('sendSelected'),null);
 });
 
 test('feedback tells delivery, a queued edit and an active session apart',t=>{
@@ -384,4 +392,70 @@ test('motion preview matches frame index, preserves active time input, stops ins
  w.part.latest=7;w.controls();
  assert.equal(get('insert').disabled,true);
  assert.match(get('status').textContent,/предыдущая версия/);
+});
+
+test('publish card distinguishes queued, each lane, remote confirmation, delay, errors and Finder mirrors', t=>{
+ const {w,get,dom}=editor();t.after(()=>dom.window.close());
+ const p=w.data.parts[0],d=w.data.cloud;
+ p.latest=83;p.versions=[{id:83,v:7,label:'v07',localEdit:true}];p.owner={held:true,mine:true,waiting:true};
+ Object.assign(w,{lastV:item=>item.versions.find(v=>v.id===item.latest),num:x=>String(x).padStart(2,'0')});
+ const {transferStatus:status,labelOwner}=w.delivery;
+ Object.assign(d,{queued:1,readyParts:{0:6},matched:{},fresh:true,verified:false,target:'drive'});
+ assert.equal(status(p).text,'В очереди');
+ assert.match(status(p).title,/v06/);
+ d.transfer={n:0,v:7,index:1,total:2,lane:'film',step:'upload'};
+ assert.match(labelOwner(p),/Загружаю 1\/2/);
+ d.transfer.step='verify';assert.match(labelOwner(p),/Сверяю 1\/2/);
+ d.transfer.index=2;d.transfer.lane='raw';assert.match(labelOwner(p),/Сверяю 2\/2/);
+ d.transfer.step='publish';assert.match(labelOwner(p),/Публикую v07/);
+ d.error='Нет сети';assert.match(labelOwner(p),/Ждёт отправки/);
+ d.error='';d.paused=true;assert.match(labelOwner(p),/На паузе/);
+ Object.assign(d,{paused:false,transfer:null,readyParts:{0:7}});
+ p.owner.waiting=false;assert.doesNotMatch(labelOwner(p),/На Диске/);
+ Object.assign(d,{queued:0,matched:{0:7},verified:true});
+ assert.match(labelOwner(p),/На Диске · v07/);
+ w.updateTeam();assert.equal(get('cloud').dataset.status,'ok');
+ d.fresh=false;assert.doesNotMatch(status(p).text,/На Диске/);
+ d.fresh=true;d.target='folder';assert.match(status(p).text,/В папке/);
+ d.error='Диск недоступен';w.updateTeam();assert.equal(get('cloud').dataset.status,'warn');
+});
+
+
+test('native updater only offers a real release, blocks unfinished operations and saves before restart',async t=>{
+ const {w,get,dom}=editor();t.after(()=>dom.window.close());
+ let sent=[],saved=[],requests=[];
+ Object.assign(w,{native:{postMessage(q){sent.push(q.action)}},standaloneLibrary:false,version:{id:4},refBusy:()=>false,
+  rememberFrame:()=>saved.push('frame'),saveDraft:()=>saved.push('draft'),toast(){},
+  library:async q=>{requests.push(q.action);return {ready:true}}});
+ const js=fs.readFileSync('studio/web/projects.js','utf8');
+ w.eval(js.slice(js.indexOf('// The native controller supplies')));
+ const button=get('installUpdate'),badge=get('appVersion');
+ assert.doesNotMatch(fs.readFileSync('studio/web/app.js','utf8'),/· T9/);
+ assert.equal(badge.textContent,'__APP_VERSION__');
+ assert.equal(button.hidden,true);
+ assert.equal(get('inbox'),null);
+ assert.equal(button.parentElement,badge.parentElement);
+ assert.deepEqual(sent,['releaseInfo']);
+ badge.click();assert.deepEqual(sent,['releaseInfo','probeRelease']);
+ for(const version of ['','not-a-version','<b>0.1.9</b>']){
+  w.studioRelease({version,busy:false});assert.equal(button.hidden,true);
+ }
+ w.studioRelease({version:'0.1.9',busy:false});
+ assert.equal(button.hidden,false);assert.equal(button.textContent.trim(),'Обновиться');
+ assert.match(button.title,/0\.1\.9/);button.click();
+ w.studioRelease({version:'0.1.9',busy:true});button.click();
+ assert.deepEqual(sent,['releaseInfo','probeRelease','installRelease']);
+ w.pending=true;
+ assert.equal((await w.studioUpdateReady(true)).ready,false);
+ assert.equal(requests.length,0);
+ w.pending=false;
+ assert.equal((await w.studioUpdateReady(false)).ready,true);
+ assert.equal((await w.studioUpdateReady(true)).ready,true);
+ assert.equal(w.document.body.inert,true);
+ await w.studioCancelUpdate();
+ assert.equal(w.document.body.inert,false);
+ await w.studioBeforeQuit();
+ assert.deepEqual(requests,['updateStatus','updatePrepare','updateCancel','flushOnQuit']);
+ assert.equal(saved.length,8);
+ w.native=null;w.studioRelease({version:'0.1.9'});assert.equal(button.hidden,true)
 });

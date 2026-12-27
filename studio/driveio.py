@@ -259,6 +259,7 @@ class Drive(Store):
         self.index={}
         self.io_lock=threading.RLock()
         self.dir_expiry=0
+        self.on_verify=None
 
     def run(self, *args, timeout=90):
         binary=tool()
@@ -343,7 +344,13 @@ class Drive(Store):
 
     def listing(self, folder):
         items=self.refresh(self.directory(folder))
-        return {r['name']:int(r.get('size',0)) for r in items if r.get('mimeType')!=FOLDER}
+        files={}
+        for item in items:
+            if item.get('mimeType')==FOLDER:continue
+            key=item['name']
+            require(key not in files,'На Диске есть файлы с одинаковым именем. Сохранил обе копии.')
+            files[key]=int(item.get('size',0))
+        return files
 
     def locate(self, name, writing=False):
         fields=check_key(name)
@@ -375,6 +382,7 @@ class Drive(Store):
                 require(sha(staged)==expected,'Локальная версия изменилась во время синхронизации.')
                 self.run('mutate','upload',str(staged),'--parent',parent,timeout=3600)
             # info does not return a digest on all Google clients. Verify the received bytes.
+            if self.on_verify:self.on_verify(name)
             duplicate=Path(temp)/'check'
             self.fetch(name,duplicate,path.stat().st_size)
             require(sha(duplicate)==expected,'На Диске другая версия. Обе копии сохранены.')

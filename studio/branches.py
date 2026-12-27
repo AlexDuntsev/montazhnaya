@@ -68,6 +68,64 @@ def install(db, cfg):
             c.execute('INSERT OR IGNORE INTO team_ui(n) VALUES(?)',(n,))
             if cfg['role']=='host' and not stream(c,n) and db.get(c,n)['latest']:
                 reset(c,n)
+            elif cfg["role"]=="host":
+                follow_handover(db,c,n)
+
+
+def follow_handover(db,c,n):
+    """Advance a still-unused host seed along confirmed linear deliveries.
+
+    Never rank unrelated local v numbers. Only host registrations create a
+    verified chain from the exact base. Distinct branches, active operations,
+    accepted revisions, detached archives and unanswered transfers stay put.
+    """
+    s=stream(c,n)
+    if not s or parallel.active(s) or s['current']!=s['root'] or json.loads(s['heads'])!=[s['root']]:
+        return
+    seed=json.loads(s['seed'])
+    if seed.get('closed') or seed.get('resumeOf'):
+        return
+    p=db.get(c,n)
+    if p['approved'] or p['busy'] or not p['latest']:
+        return
+    seat=one(c,'SELECT * FROM seats WHERE n=?',(n,))
+    if (not seat or seat['pending'] or seat['stage'] or seat['epoch']!=seed['epoch']
+            or seat['holder']!=seed['owner'] or one(c,'SELECT 1 FROM team_ui WHERE n=? AND pending=1',(n,))
+            or one(c,"SELECT 1 FROM jobs WHERE n=? AND state IN ('running','queued')",(n,))
+            or one(c,"SELECT 1 FROM activity WHERE n=? AND ticket=? AND stage IN ('running','queued')",(n,s['root']))
+            or one(c,"SELECT 1 FROM nodes WHERE root=? AND kind!='base'",(s['root'],))
+            or one(c,'SELECT 1 FROM journal WHERE instr(body,?)>0',(s['root'],))):
+        return
+    root=node(c,s['root'])
+    if not root or root['kind']!='base':
+        return
+    prev=db.version(c,n,root['vid'])
+    crossed=prev['id']==p['latest']
+    # Uniqueness matters. An independent cut must never be treated as a successor.
+    while True:
+        candidates=select(c,"""SELECT v.* FROM handovers h JOIN versions v ON v.id=h.vid
+                               WHERE h.base=? AND v.n=?""",(prev['id'],n))
+        if not candidates:
+            break
+        if len(candidates)!=1:
+            return
+        v=candidates[0]
+        if (v['v']!=prev['v']+1 or v.get('local_archive') or not v['sha'] or not v['frames']
+                or one(c,'SELECT 1 FROM nodes WHERE vid=?',(v['id'],))):
+            return
+        prev=v
+        crossed=crossed or v['id']==p['latest']
+    if prev['id']==root['vid'] or not crossed:
+        return
+    if not Path(prev['path']).is_file() or (prev['raw_frames'] and not Path(prev['raw']).is_file()):
+        return
+    if db.sha(prev['path'])!=prev['sha']:
+        return
+    c.execute("UPDATE parts SET latest=?,uploaded=NULL,drive='',touched=? WHERE n=?",(prev['id'],now(),n))
+    reset(c,n)
+    db.log(c,n,'version','Открыта последняя полученная версия · '+prev['label'],prev['id'])
+    return prev['id']
+
 
 
 def stream(c,n):
@@ -597,10 +655,7 @@ def describe(sync,remote,msg):
         if sync.sent.get(meta['name'])==meta['sha']:
             continue
         require(not sync.cfg['paused'],'Передача остановлена.')
-        sync.activity='Передаю ветку · '+db.title(n)
-        remote.put('Видео/'+meta['name'],Path(v['path' if lane=='film' else 'raw']),meta['sha'])
-        sync.sent[meta['name']]=meta['sha']
-        sync.persist()
+        sync.upload_video(remote,n,v,lane,meta,Path(v['path' if lane=='film' else 'raw']))
     msg['version']=co.verify_media(info)
 
 

@@ -287,6 +287,16 @@ def run(db,worker,j):
     ctx.project.makevideo(plan,Path(base['path']),work,out,raw,base['raw_start'] or 0,
                           angles={k:Path(t['path']) for k,t in tracks.items()})
     require(db.probe(out)==(frames,1920,1080),'Не совпадает длительность результата. Ветки сохранены.')
+    import continuity
+    if reason:
+        checks=[dict(whole=True,comment=spec['instruction'] or 'Сохранить обе правки и контекст исходной сцены.')]
+        plan,summary=continuity.review(db,worker,j,work,continuity.straight(base['frames']),plan,Path(base['path']),
+             out,checks,summary,work/'Сравнение',lambda p:normalize(p,tracks),
+             lambda p,w,f:ctx.project.makevideo(p,Path(base['path']),w,f,raw,base['raw_start'] or 0,
+                        angles={k:Path(t['path']) for k,t in tracks.items()}),mode='merge')
+        frames=length(plan)
+        atomic_json(work/'merge.json',dict(parents=spec['parents'],base=refs['film']['id'],plan=plan))
+    else:continuity.technical(out,frames)
     ch=pair=None
     if raw:
         pair=work/'joined.mp4'
