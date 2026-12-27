@@ -411,3 +411,149 @@ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"
         assert tip(ctx,2)['merged'] and tip(ctx,2)['frames']==21
         assert not part(ctx,2).get('fork') and not part(ctx,2)['approved']
     print('OK — three concurrent cuts, opposing resolutions and a second merge through the CLI test executable',flush=True)
+
+
+def test_direct(host,folder,await_jobs,legacy):
+    """Two Macs start work before either editor or publisher can reply."""
+    import driveio
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    team.Sync(host,team.configure(host.db,conn,'Автор'))
+    sync(host)
+    remote=driveio.Mirror(folder)
+    first=remote.read(driveio.ROOT)
+    if legacy:
+        for p in first['parts']:
+            p.pop('stream')
+        (folder/driveio.ROOT).write_bytes(driveio.encode(first))
+    a,b=peers(host,conn)
+    sync(a,b)
+    # Sending comments is separate from running an editor. The presenter
+    # stays offline from before submission until after the merge.
+    note(a,1,'Вернуть вопрос',at=5)
+    a.act(dict(action='suggest',**addr(a,1)))
+    sync(a,b,b)
+    assert len(part(b,1)['notes'])==1 and part(b,1)['notes'][0]['state']=='received'
+    assert not part(b,1)['jobs'] and not part(a,1)['jobs']
+    a.act(dict(action='assignment',mode='claim',targets=[dict(epoch=0,**addr(a,1))]))
+    z=part(a,1)['notes'][0]
+    selection=[dict(id=z['id'],text=z['text'],nonce=z['nonce'],version=z['version'],latest=part(a,1)['latest'])]
+    with patch.object(a,'jobs',None):
+        assert a.act(dict(action='dispatch',selection=selection))['queued']==1
+        blocked(lambda:a.act(dict(action='dispatch',selection=selection)))
+        a.act(dict(action='cancel',job=part(a,1)['jobs'][0]['id'],**addr(a,1)))
+    initial=set((folder/'Сессии').glob('*.json'))
+    for editor in (a,b):
+        with editor.db.tx() as c:
+            v=editor.db.version(c,0,editor.db.get(c,0)['latest'])
+        for lane in ('film','raw'):
+            editor.team.media(v,lane)
+        editor.team.adjust({'pause':True})
+    for editor,at in ((a,2),(b,14)):
+        before=part(editor,0)
+        ref=dict(**addr(editor,0),epoch=before['owner']['epoch'])
+        reply=editor.act(dict(action='assignment',mode='claim',targets=[ref]))
+        assert not reply['pending'] and part(editor,0)['owner']['mine']
+        blocked(lambda:editor.act(dict(action='assignment',mode='claim',targets=[ref])))
+        cut(editor,0,at,at+3,await_jobs)
+        assert tip(editor,0)['frames']==27 and part(editor,0)['owner']['waiting']
+    assert set((folder/'Сессии').glob('*.json'))==initial
+    for editor in (a,b):
+        editor.team.adjust({'pause':False})
+    # Deliberately serialize publication after both worked independently.
+    sync(a,b,a,b)
+    for editor in (a,b):
+        owner=part(editor,0)['owner']
+        assert owner['mine'] and set(owner['people'])=={'Первый','Второй'},owner
+        fork=part(editor,0)['fork']
+        assert len(fork['heads'])==2 and fork['base']['frames']==30
+        assert not owner['waiting'] and not owner['pending']
+    assert not list((folder/'Сессии').glob('work-*.json'))
+    a.act(resolve(a,0))
+    await_jobs(a)
+    sync(a,b)
+    for editor in (a,b):
+        assert tip(editor,0)['frames']==24 and not part(editor,0).get('fork')
+    if legacy:
+        # A newly joined editor sees the same merge even with an older publisher.
+        for ctx in (a,b):
+            library.CASES.pop(ctx.key)
+        try:
+            late=guest(host,conn)
+            sync(late)
+            assert tip(late,0)['frames']==24 and len(part(late,0)['versions'])==4
+        finally:
+            library.CASES.update({a.key:a,b.key:b})
+    # Upgrading the publisher imports every edit made before the upgrade.
+    sync(host,a,b)
+    assert tip(host,0)['frames']==24 and len(part(host,0)['versions'])==4
+    assert all(tip(editor,0)['frames']==24 for editor in (a,b))
+    print('OK — immediate offline edits, serialized reconnect, two preserved cuts and merge', 'legacy' if legacy else 'current',flush=True)
+
+
+def test_publisher_changes(host,folder,await_jobs):
+    """The legacy publisher advances while a newer peer has an unsent local v02."""
+    import copy,driveio
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    team.Sync(host,team.configure(host.db,conn,'Автор'))
+    sync(host)
+    remote=driveio.Mirror(folder)
+    first=remote.read(driveio.ROOT)
+    for p in first['parts']:
+        p.pop('stream')
+    (folder/driveio.ROOT).write_bytes(driveio.encode(first))
+    a,b=peers(host,conn)
+    sync(a,b)
+    def publish(doc,stamp):
+        digest=driveio.digest(driveio.encode(doc))
+        remote.write(f'Сессии/state-{stamp:016}-{digest}.json',doc)
+    # The publisher and editor start from the same footage.
+    a.act(dict(action='assignment',mode='claim',targets=[dict(epoch=0,**addr(a,0))]))
+    cut(a,0,3,7,await_jobs)
+    assert tip(a,0)['frames']==26
+    with host.db.tx(True) as c:
+        host_v=host.db.version(c,0,host.db.get(c,0)['latest'])
+    # Mimic a linear publisher: create a different v02 using existing footage.
+    other=copy.deepcopy(first)
+    other['parts'][2]['owner']=dict(device=tag(),epoch=1,name='Редактор')
+    pub=other['parts'][0]
+    alternative=copy.deepcopy(other['parts'][1]['version'])
+    alternative.update(v=2,label='v02',source=host_v['source'])
+    pub.update(version=alternative,owner=dict(device=tag(),epoch=1,name='Редактор'))
+    publish(other,1)
+    sync(a,b,a)
+    for ctx in (a,b):
+        p=part(ctx,0)
+        assert sorted(v['frames'] for v in p['fork']['heads'])==[26,30]
+        assert p['fork']['base']['frames']==30 and len(p['versions'])==3
+        assert set(p['owner']['people'])=={'Первый','Редактор'}
+    assert tip(a,0)['frames']==26
+    assert tip(b,0)['frames']==30
+    before=part(a,2)
+    a.act(dict(action='assignment',mode='takeover',targets=[dict(epoch=before['owner']['epoch'],**addr(a,2))]))
+    sync(a,b,a)
+    assert part(a,2)['owner']['mine'] and not part(a,2)['jobs']
+    assert part(b,2)['owner']['people']==['Первый']
+    assert tip(a,2)['frames']==36
+    assert not list((folder/'Сессии').glob('work-*.json'))
+    # A guest joining after the publisher upgrades must replay *both* the
+    # publisher's successive versions and any competing cuts in the journal.
+    upgraded=copy.deepcopy(other)
+    with a.db.tx() as c:
+        for n in (0,2):
+            upgraded['parts'][n]['stream']=json.loads(branches.stream(c,n)['seed'])
+    publish(upgraded,2)
+    sync(a,b)
+    for ctx in (a,b):
+        library.CASES.pop(ctx.key)
+    try:
+        late=guest(host,conn)
+        sync(late)
+        p=part(late,0)
+        assert sorted(v['frames'] for v in p['fork']['heads'])==[26,30]
+        assert len(p['versions'])==3 and p['owner']['people']==part(a,0)['owner']['people']
+        assert part(late,2)['owner']['people']==['Первый']
+    finally:
+        library.CASES.update({a.key:a,b.key:b})
+    print('OK — compatibility snapshot preserves both v02 siblings, base footage and incoming owner',flush=True)

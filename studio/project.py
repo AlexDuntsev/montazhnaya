@@ -13,7 +13,7 @@ def render(args,out,record,frames,chapters=-1):
  temp=out.with_name('.render-'+uuid.uuid4().hex+'.mp4')
  command=[BIN/'ffmpeg','-hide_banner','-nostdin','-v','error','-y','-threads','3','-filter_threads','2','-filter_complex_threads','2',*args,
           '-c:v','libx264','-preset','veryfast','-threads','4','-g','60','-crf','17','-pix_fmt','yuv420p','-video_track_timescale','15360',
-          '-c:a','aac','-b:a','224k','-ac','2','-ar','48000','-map_metadata','-1','-map_chapters',str(chapters),'-movflags','+faststart',temp]
+          '-c:a','aac','-b:a','224k','-ac','2','-ar','48000','-map_metadata',str(chapters),'-map_chapters',str(chapters),'-movflags','+faststart',temp]
  try:
   with record.open('ab')as log:
    success=subprocess.run(command,cwd=out.parent,stderr=log).returncode==0

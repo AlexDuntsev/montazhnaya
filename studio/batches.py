@@ -54,7 +54,8 @@ def dispatch_received(ctx, body):
             seen.add(x['id'])
             note = db.one(c,"""SELECT x.n,x.version,x.nonce,x.text,p.latest,p.approved
                           FROM notes x JOIN parts p ON p.n=x.n
-                          WHERE x.id=? AND x.state IN ('draft','received') AND x.author IS NOT NULL""",(x['id'],))
+                          WHERE x.id=? AND x.state IN ('draft','received','delivered','sending')
+                          AND x.author IS NOT NULL AND x.job IS NULL""",(x['id'],))
             require(note and not note['approved'] and note['latest']==x.get('latest') and
                     note['version']==x.get('version') and note['nonce']==x.get('nonce') and note['text']==x.get('text'),
                     'Правка или версия изменилась. Откройте входящие заново.')

@@ -12,10 +12,11 @@ import re
 import uuid
 
 import driveio as io
+import parallel
 from reviewdb import Conflict, require, enc, now, one, select, atomic_json, tc
 
 KEY = re.compile('[0-9a-f]{32}')
-ENTRY = re.compile(r'branch-([0-9a-f]{32})-([0-9a-f]{64})\.json')
+ENTRY = re.compile(r'(?:branch|parallel)-([0-9a-f]{32})-([0-9a-f]{64})\.json')
 MOVES = ('claim','join','takeover','release')
 NODE = ('cut','merge','pick')
 
@@ -170,30 +171,35 @@ def same_seats(people):
 
 
 def change(ctx,body):
-    """A local durable outbox. The first successful Drive round trip suffices."""
+    """Joining is local. Only destructive roster changes wait for a Drive round trip."""
     db=ctx.db
     mode=body.get('mode')
     rows=body.get('targets')
     require(mode in MOVES and type(rows) is list and 0<len(rows)<=500,'Выберите фрагменты.')
-    require(not ctx.team.cfg['paused'],'Возобновите синхронизацию проекта.')
+    enter=mode in ('claim','join')
+    if not enter:
+        require(not ctx.team.cfg['paused'],'Возобновите синхронизацию проекта.')
     with db.tx(True) as c:
         device=actor(c)
         targets=[]
         seen=set()
         for row in rows:
-            n=row['n']
+            n=row.get('n') if type(row) is dict else None
             require(type(n) is int and n not in seen,'Проверьте выбор.')
             seen.add(n)
             p=db.get(c,n)
             seat=one(c,'SELECT * FROM seats WHERE n=?',(n,))
             s=stream(c,n)
-            require(s,'Подключаю общий проект. Для старого проекта обновите приложение автора до 0.1.1.')
+            if not s and ctx.peer:
+                require(not row.get('root'),'Состав изменился. Проверьте выбор.')
+                s=parallel.start(db,c,ctx.team.cfg,n,parallel.origin(c,n))
+            require(s,'Откройте свежую версию фрагмента и повторите выбор.')
             group=members(s)
             mine=ticket(s,device)
             stamp=same_seats(group)
             require(row.get('version')==p['latest'] and row.get('epoch')==seat['epoch'] and
                     row.get('roster',stamp)==stamp and row.get('root',s['root'])==s['root'] and
-                    row.get('head',s['current'])==s['current'],'Состав или версия изменились. Откройте список заново.')
+                    row.get('head',s['current'])==s['current'],'Состав или версия изменились. Проверьте выбор.')
             require(not p['approved'] and not p['busy'] and not seat['pending'],'Эта часть уже утверждена или обновляется.')
             if mode=='claim':
                 require(not group,'Часть уже заняли. Выберите совместный монтаж или перехват.')
@@ -208,14 +214,22 @@ def change(ctx,body):
                     msg=json.loads(r['body'])
                     require(not any(t and t['n']==n for t in msg.get('targets',[msg.get('base')])),
                             'Дождитесь передачи обложки или монтажа.')
-            targets.append(dict(n=n,root=s['root'],epoch=seat['epoch'],roster=stamp,head=s['current'],ticket=mine))
+            targets.append(dict(n=n,root=s['root'],epoch=seat['epoch'],roster=stamp,head=s['current'],ticket=mine,
+                                **parallel.params(s)))
         msg=operation(c,mode,targets=targets)
+        if enter:
+            msg['instant']=True
         put(c,msg)
-        for t in targets:
-            c.execute("UPDATE seats SET pending=?,info='' WHERE n=?",(msg['id'],t['n']))
-            db.log(c,t['n'],'info','Синхронизирую выбор с Диском.',db.get(c,t['n'])['latest'])
+        if enter:
+            apply_seats(db,c)
+            for t in targets:
+                require(ticket(stream(c,t['n']),device)==msg['id'],'Состав изменился. Проверьте выбор.')
+        else:
+            for t in targets:
+                c.execute("UPDATE seats SET pending=?,info='' WHERE n=?",(msg['id'],t['n']))
+                db.log(c,t['n'],'info','Синхронизирую выбор с Диском.',db.get(c,t['n'])['latest'])
     ctx.team.wake.set()
-    return dict(pending=True,count=len(targets))
+    return dict(pending=not enter,count=len(targets))
 
 
 def checkpoint_id(op,n):
@@ -237,7 +251,10 @@ def apply_seats(db,c):
     barriers={}
     results={}
     waves={}
-    for rec in select(c,"SELECT * FROM journal WHERE state='seen' AND kind IN ('claim','release','join','takeover') ORDER BY clock,id"):
+    for rec in select(c,"""SELECT * FROM journal WHERE
+            (state='seen' AND kind IN ('claim','release','join','takeover')) OR
+            (state='out' AND kind IN ('claim','join') AND json_extract(body,'$.instant')=1)
+            ORDER BY clock,id"""):
         event=json.loads(rec['body'])
         mode=rec['kind']
         device=event['device']
@@ -258,12 +275,12 @@ def apply_seats(db,c):
             elif mode=='release':
                 valid &= bool(own and own['ticket']==t['ticket'])
             elif mode in ('claim','join'):
-                # Genuine simultaneous requests against the same observed roster
-                # become parallel memberships. Stale queued requests never get sent.
+                # Offline edits are additive. They never evict a teammate, even
+                # if a different roster was published while the Mac was offline.
                 concurrent=waves.get(n)==(mode,t['epoch'],t['roster'])
                 fresh=(counts[n]==t['epoch'] and same_seats(people)==t['roster'] and
                        bool(people)==(mode=='join'))
-                valid &= bool(not own and (concurrent or fresh))
+                valid &= bool(not own and (event.get('instant') is True or concurrent or fresh))
             else:
                 valid &= bool(counts[n]==t['epoch'] and same_seats(people)==t['roster'] and
                               any(p['device']!=device for p in people))
@@ -563,6 +580,8 @@ def read_journal(sync,remote,listing,cached):
             require(msg['id']==m[1],'Несовпадение имени ветки.')
             check_op(msg,sync.cfg,len(db.sequence()))
             with db.tx(True) as c:
+                if name.startswith('parallel-'):
+                    parallel.receive(sync,c,msg)
                 put(c,msg,'seen',m[2])
                 if msg['kind']=='activity':
                     mark_activity(c,msg)
@@ -579,6 +598,11 @@ def obsolete(db,c,msg):
         seat=one(c,'SELECT * FROM seats WHERE n=?',(t['n'],))
         if (not s or s['root']!=t['root'] or same_seats(members(s))!=t['roster']
                 or seat['epoch']!=t['epoch'] or db.get(c,t['n'])['approved']):
+            return True
+        if msg['kind']=='takeover' and (s['current']!=t['head'] or one(c,
+                """SELECT 1 FROM journal j WHERE j.state='seen' AND j.kind IN ('cut','pick','merge')
+                   AND json_extract(j.body,'$.root')=? AND NOT EXISTS (SELECT 1 FROM nodes v WHERE v.id=j.id)""",
+                (s['root'],))):
             return True
     return False
 
@@ -599,7 +623,12 @@ def exchange(sync,remote,listing):
         if sync.cfg['paused']:
             return
         msg=dict(json.loads(row['body']),format='branches/1',project=sync.cfg['id'])
-        if row['kind'] in MOVES and not any(name.startswith('branch-'+row['id']+'-') for name in listing):
+        with db.tx() as c:
+            compat=(any('base' in t for t in msg['targets']) if row['kind'] in MOVES else
+                    parallel.active(one(c,'SELECT seed FROM editions WHERE root=?',(msg['root'],))))
+        prefix='parallel-' if compat else 'branch-'
+        joining=row['kind'] in ('claim','join') and msg.get('instant') is True
+        if row['kind'] in MOVES and not joining and not any(name.startswith(prefix+row['id']+'-') for name in listing):
             with db.tx(True) as c:
                 if obsolete(db,c,msg):
                     why='Состав изменился. Откройте распределение заново.'
@@ -612,7 +641,7 @@ def exchange(sync,remote,listing):
             describe(sync,remote,msg)
         check_op(msg,sync.cfg,len(db.sequence()))
         digest=io.digest(io.encode(msg))
-        name='branch-'+msg['id']+'-'+digest+'.json'
+        name=prefix+msg['id']+'-'+digest+'.json'
         sync.activity='Сохраняю версии' if msg['kind'] in NODE else 'Сверяю состав на Диске'
         remote.write('Сессии/'+name,msg)
         with db.tx(True) as c:
@@ -962,6 +991,7 @@ def describe_part(c,n,part,device):
     group=members(s)
     own=bool(ticket(s,device))
     part['owner'].update(mine=own,held=bool(group),name=', '.join(p['name'] for p in group),
+                         legacy=parallel.active(s),
                          people=[x['name'] for x in group],roster=same_seats(group),root=s['root'],
                          head=s['current'],waiting=outstanding(c,n),
                          loading=bool(one(c,'SELECT 1 FROM team_ui WHERE n=? AND pending=1',(n,))))

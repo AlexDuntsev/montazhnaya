@@ -14,19 +14,37 @@ function editor(legacy=false){
  Object.assign(w,{part:w.data.parts[0],n:0,$:get,esc:String,icon:()=>'',timeStr:String,number:String,
   ordered:()=>w.data.parts,importing:false,v:{pause(){}},rememberFrame(){},saveDraft(){},pending:false,
   panel(title,body){get('dialogbody').innerHTML=body;get('dialog').open=true}});
- w.eval(fs.readFileSync('studio/web/team.js','utf8')+'\nwindow.updateTeam=teamHeader;');
+ w.latest=()=>true;
+ w.tc=x=>String(x);
+ w.eval(fs.readFileSync('studio/web/team.js','utf8')+'\nObject.assign(window,{updateTeam:teamHeader,observerActions,teamInbox,takeoverRow,bindTakeover,enterEditor});');
  w.updateTeam();
  return {w,get,dom};
 }
 
-test('older host offers exclusive requests without pretending takeover is possible', t=>{
+test('one click starts local editing or joins a teammate even when the publisher is offline', async t=>{
  const {w,get,dom}=editor(true); t.after(()=>dom.window.close());
- w.data.parts[2].owner={held:true,legacy:true,name:'Таня'};
+ const calls=[];
+ w.post=async(action,body)=>{calls.push({action,body});return true};
+ w.data.cloud.paused=true;w.updateTeam();
+ await get('partOwner').onclick();
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].action,'assignment');
+ assert.equal(calls[0].body.mode,'claim');
+ assert.equal(calls[0].body.targets[0].n,0);
+ assert.equal(get('dialog').open,false);
+ w.part=w.data.parts[2];w.n=2;
+ w.part.owner={held:true,legacy:true,name:'Таня',epoch:1};
+ w.updateTeam();
+ assert.equal(get('partOwner').disabled,false);
+ await get('partOwner').onclick();
+ assert.equal(calls[1].body.mode,'join');
+ assert.equal(calls[1].body.targets[0].n,2);
+ assert.equal(get('dialog').open,false);
  get('chooseParts').click();
+ get('assignModes').querySelector('[data-mode=join]').click();
  assert.equal(get('takeParts').disabled,false);
- assert.equal(get('assignModes').querySelector('[data-mode=takeover]:not([hidden]):enabled'),null);
- assert.match(get('assignHint').textContent,/основно.*Mac/i);
- assert.equal(get('assignList').querySelector('[data-number="2"]').disabled,true);
+ assert.doesNotMatch(get('assignHint').textContent,/запрос|подтвердит/i);
+ assert.equal(get('assignList').querySelector('[data-number="2"]').disabled,false);
 });
 
 test('open picker follows incoming changes and preserves only unchanged deliberate choices',t=>{
@@ -43,7 +61,7 @@ test('open picker follows incoming changes and preserves only unchanged delibera
  assert.equal(row(1).checked,false);
  assert.equal(get('takeParts').disabled,true);
  row(2).click(); w.data.cloud.paused=true;w.updateTeam();
- assert.equal(get('takeParts').disabled,true);
+ assert.equal(get('takeParts').disabled,false);
 });
 
 test('search by editor or fragment limits bulk selection to visible matches',t=>{
@@ -78,4 +96,98 @@ test('team mode exposes separate counts and searches the current editor by name'
  input.value='ТАНЯ';input.dispatchEvent(new w.Event('input'));
  assert.equal(get('assignList').querySelectorAll('input').length,1);
  assert.equal(get('assignList').querySelector('input').dataset.number,'2');
+});
+
+test('the editor distinguishes running edits from sending feedback and isolates the current part',t=>{
+ const {w,get,dom}=editor(true); t.after(()=>dom.window.close());
+ w.part.notes=[{state:'draft',id:1,version:1,text:'Стук'}];
+ get('outbox').innerHTML=w.observerActions(w.part);
+ assert.match(get('startHere').textContent,/монтаж/i);
+ assert.match(get('suggest').textContent,/команд/i);
+ assert.doesNotMatch(get('outbox').textContent,/запроси|основной Mac/i);
+ for(const p of w.data.parts){
+  p.versions=[{id:1,label:'v01'}];
+  p.notes.push({id:p.n+2,state:'received',version:1,author:'Автор',at:10,text:p.title});
+ }
+ w.part.notes.shift();
+ w.part.notes[0].state='delivered';
+ get('outbox').innerHTML=w.observerActions(w.part);
+ assert.match(get('startHere').textContent,/правки/i);
+ assert.equal(get('suggest'),null);
+ for(const p of w.data.parts)p.owner.mine=true;
+ w.teamInbox(0);
+ assert.equal(get('dialogbody').querySelectorAll('.incomingLine').length,1);
+ assert.match(get('dialogbody').textContent,/Интро/);
+ assert.doesNotMatch(get('dialogbody').textContent,/Финал/);
+ get('incomingAll').click();
+ assert.match(get('sendSelected').textContent,/1$/);
+});
+
+test('takeover sits inside feedback for an occupied part and only changes its assignment',async t=>{
+ const {w,get,dom}=editor(true); t.after(()=>dom.window.close());
+ let calls=[];
+ w.post=async(...args)=>{calls.push(args);return true};
+ const render=()=>{
+  get('outbox').innerHTML=w.observerActions(w.part);
+  w.bindTakeover(w.part);
+ };
+ w.part.notes=[{state:'delivered',id:1,version:1,author:'Саша',text:'Стук'}];
+ render();
+ assert.equal(get('takeoverHere'),null);
+ w.part.owner={held:true,legacy:true,epoch:3,name:'Саша'};
+ render();
+ assert.equal(get('takeoverHere').textContent,'Перехватить');
+ assert.match(get('outbox').textContent,/Саша/);
+ assert.equal(get('startHere').textContent,'Работать вместе');
+ assert.equal(get('suggest'),null);
+ await get('takeoverHere').onclick();
+ assert.equal(calls.length,1);
+ assert.equal(calls[0][0],'assignment');
+ assert.equal(calls[0][1].mode,'takeover');
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[0][1].targets)),[{n:0,version:1,epoch:3}]);
+ assert.equal(get('dialog').open,false);
+ assert.equal(w.part.notes[0].state,'delivered');
+ assert.equal(get('takeoverHere').disabled,true);
+ w.part.owner.people=['Саша','Я'];w.part.owner.mine=true;
+ w.part.owner.info='Состав изменился. Проверьте выбор.';
+ get('outbox').innerHTML=w.takeoverRow(w.part);
+ assert.ok(get('takeoverHere'));
+ assert.match(get('outbox').textContent,/Состав изменился/);
+ assert.match(get('outbox').textContent,/Саша/);
+ w.part.owner.people=['Я'];get('outbox').innerHTML=w.takeoverRow(w.part);
+ assert.equal(get('takeoverHere'),null);
+ w.part.owner.mine=false;w.part.owner.people=['Саша'];w.part.approved=1;
+ get('outbox').innerHTML=w.takeoverRow(w.part);
+ assert.equal(get('takeoverHere'),null);
+ w.part.approved=null; w.data.cloud.paused=true;render();
+ assert.equal(get('takeoverHere').disabled,true);
+ assert.equal(get('startHere').disabled,false);
+ w.data.cloud.paused=false;render();
+ const old=get('takeoverHere');
+ w.part={...w.part,latest:3};w.data.parts[0]=w.part;
+ await old.onclick();
+ assert.equal(calls.length,1);
+});
+
+test('one click on a free part opens only its incoming notes after a fresh assignment',async t=>{
+ const {w,get,dom}=editor(); t.after(()=>dom.window.close());
+ w.version={id:1};
+ for(const p of w.data.parts){
+  p.versions=[{id:1,label:'v01'}];
+  p.notes.push({id:p.n+1,state:'received',version:1,author:'Саша',text:p.title});
+ }
+ w.data.parts[2].owner.mine=true;
+ let calls=[];
+ w.post=async(action,body)=>{
+  calls.push(action);
+  assert.equal(body.mode,'claim');
+  await Promise.resolve();
+  w.data.parts[0]=w.part={...w.part,owner:{mine:true,held:true,epoch:1}};
+  return true;
+ };
+ await w.enterEditor();
+ assert.deepEqual(calls,['assignment']);
+ assert.equal(get('dialogbody').querySelectorAll('.incomingLine').length,1);
+ assert.match(get('dialogbody').textContent,/Интро/);
+ assert.equal(get('sendSelected').disabled,true);
 });

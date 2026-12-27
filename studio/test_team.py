@@ -60,10 +60,13 @@ def test_engines(ctx):
             self.stdin.close=lambda: None
             self.stdout=BytesIO((json.dumps(init)+'\n'+json.dumps(final)+'\n').encode())
             self.cmd=args
+            self.cwd=kw['cwd']
             calls.append(self)
         def wait(self):
             return 0
     calls=[]
+    location=x.ROOT/'Работа на внешнем диске'
+    location.symlink_to(x.DATA,target_is_directory=True)
     with patch.object(providers,'executable',side_effect=lambda key:'/unit/'+key),patch.object(subprocess,'Popen',Child):
         for i,key in enumerate(providers.NAMES):
             sid=str(uuid.uuid4())
@@ -78,8 +81,11 @@ def test_engines(ctx):
                 final=dict(event='result',result=dict(conversation_id=sid,status='SUCCESS',response='Сделано'))
             req=dict(id=500+i,n=0,provider=key)
             for loop in range(2):
-                result=ctx.worker.execute(req,'Образец',x.ROOT)
+                result=ctx.worker.execute(req,'Образец',location)
                 args=calls[-1].cmd
+                assert calls[-1].cwd==x.DATA.resolve()
+                if key=='codex':
+                    assert args[args.index('-C')+1]==str(x.DATA.resolve())
                 assert (sid in args)==bool(loop)
                 assert args[0]=='/unit/'+key and 'Образец' not in args and '--continue' not in args
                 assert not any('skip-permission' in arg or 'bypassPermissions' in arg for arg in args)
@@ -228,16 +234,13 @@ def test_team(host, folder, await_jobs):
     finally:
         library.CASES[peer.key]=peer
     assert rival.key!=peer.key and rival.team.cfg['device']!=peer.team.cfg['device']
-    assert take(peer,0,2)['pending']
-    assert take(rival,0)['pending']
-    assert not seat(peer,0)['mine']
-    # Offline proposals remain drafts on their own computer until delivery.
+    # Selecting a part is local. Membership sync never gates the editor.
+    assert not take(peer,0,2)['pending']
+    assert seat(peer,0)['mine'] and not seat(peer,0)['pending']
     note(peer,0,'вырежи',at=8,end=11)
-    blocked(lambda:peer.act(dict(action='submit',**addr(peer,0))))
     tick(peer,rival)
     assert seat(peer,0)['mine'] and seat(peer,2)['mine']
     assert seat(rival,0)['held'] and not seat(rival,0)['mine'] and not seat(rival,0)['pending']
-    assert seat(rival,0)['info']
     assert not seat(host,0)['mine'] and seat(host,0)['held']
     blocked(lambda:take(host,0))
     blocked(lambda:take(rival,0))
@@ -403,7 +406,7 @@ def test_mixed_history(host,folder):
     recovered=cached.snapshot()['parts'][0]
     assert [v['label'] for v in recovered['versions']][:2]==['v04','v03']
     blocked(active.team.sync)
-    assert active.snapshot()['parts'][2]['owner']['pending']
+    assert active.snapshot()['parts'][2]['owner']['mine']
     # A publisher can return to the same seed after a compatibility snapshot.
     # Replay an unchanged part in branched mode without losing its node.
     upgraded=copy.deepcopy(fourth)
@@ -422,26 +425,47 @@ def test_mixed_history(host,folder):
     assert db.load(peer.db.DATA/'peer-state.json')==fourth
     def assign(n,mode='claim',epoch=0):
         return peer.act(dict(action='assignment',mode=mode,targets=[dict(epoch=epoch,**addr(peer,n))]))
+    # A previous installation was waiting for permission from the publisher.
+    # Retire only that request, allowing the user to start immediately.
+    with peer.db.tx(True) as c:
+        ref=team.ownership.stamp(peer.db,c,2)
+        old_id=team.ownership.task(c,peer.team.cfg,'claim',dict(targets=[ref]))
+        c.execute('UPDATE seats SET pending=? WHERE n=2',(old_id,))
+    team.ownership.install(peer.db,peer.team.cfg)
+    assert not peer.snapshot()['parts'][2]['owner']['pending']
     blocked(lambda:assign(1,epoch=1))
-    blocked(lambda:assign(1,'takeover',1))
     blocked(lambda:assign(2,epoch=7))
-    assert assign(2)['pending']
+    assert not assign(2)['pending']
+    assert peer.snapshot()['parts'][2]['owner']['mine']
+    assert not assign(1,'join',1)['pending']
+    joined=peer.snapshot()['parts'][1]['owner']
+    assert joined['mine'] and set(joined['people'])=={'Редактор','Соавтор'}
     peer.team.sync()
-    assert not peer.snapshot()['parts'][2]['owner']['mine']
-    msg=remote.read('Сессии/'+next(k for k in remote.listing('Сессии') if k.startswith('work-')))
-    assert msg['kind']=='claim' and msg['targets'][0]['n']==2
-    fourth['parts'][2]['owner']=dict(device=msg['device'],epoch=1,name='Соавтор')
-    fourth['ack']=[dict(id=msg['id'],device=msg['device'],ok=1)]
+    assert not any(k.startswith('work-') for k in remote.listing('Сессии'))
+    assert assign(1,'takeover',joined['epoch'])['pending']
+    peer.team.sync()
+    assert peer.snapshot()['parts'][1]['owner']['people']==['Соавтор']
     publish(fourth,3)
     owner=peer.snapshot()['parts'][2]['owner']
     assert owner['mine'] and not owner['pending']
     assert assign(2,'release',1)['pending']
     blocked(lambda:assign(2,'release',1))
+    # The publisher still knows an exclusive grant from a previous app version.
+    # Releasing it must clear the old roster too, exactly once.
+    held=copy.deepcopy(fourth)
+    held['parts'][0]['owner']=dict(device=peer.team.cfg['device'],epoch=1,name=peer.team.cfg['name'])
+    publish(held,4)
+    assert assign(0,'release',1)['pending']
+    peer.team.sync()
+    peer.team.sync()
+    assert not peer.snapshot()['parts'][0]['owner']['held']
+    mirrored=[remote.read('Сессии/'+name) for name in remote.listing('Сессии') if name.startswith('work-')]
+    assert len(mirrored)==1 and mirrored[0]['kind']=='release' and mirrored[0]['targets'][0]['n']==0
     # The same publisher may upgrade again. A real claim in the journal
     # protects concurrent work, but must not block a later stream snapshot.
     digest=io.digest(io.encode(upgraded))
-    remote.write(f'Сессии/state-{4:016}-{digest}.json',upgraded)
+    remote.write(f'Сессии/state-{5:016}-{digest}.json',upgraded)
     active.team.sync()
     assert active.snapshot()['parts'][0]['versions'][0]['label']=='v04'
     assert active.snapshot()['parts'][2]['owner']['mine']
-    print('OK — mixed publisher history, anchored draft, exclusive claim, confirmation and release',flush=True)
+    print('OK — mixed publisher history, anchored draft, immediate editing and shared membership',flush=True)

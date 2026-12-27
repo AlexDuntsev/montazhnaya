@@ -22,7 +22,7 @@ PYLIB = f'python{sys.version_info.major}.{sys.version_info.minor}'
 PYTHON = Path(sys.base_prefix)
 BACKEND = (
     'server.py', 'library.py', 'reviewdb.py', 'slots.py', 'workers.py',
-    'project.py', 'assemble.py', 'providers.py', 'driveio.py', 'collaboration.py', 'batches.py', 'bootstrap.py', 'ownership.py', 'portable.py', 'branches.py', 'reconcile.py',
+    'project.py', 'assemble.py', 'providers.py', 'driveio.py', 'collaboration.py', 'batches.py', 'bootstrap.py', 'ownership.py', 'portable.py', 'branches.py', 'reconcile.py', 'parallel.py',
 )
 WEB = ('index.html', 'app.css', 'app.js', 'projects.js', 'team.js', 'team.css', 'icon.svg', 'font.ttf')
 

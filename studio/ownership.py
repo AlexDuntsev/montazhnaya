@@ -34,7 +34,12 @@ def install(db, cfg):
         c.execute("INSERT OR REPLACE INTO preferences(key,value) VALUES('device',?)",(cfg['device'],))
         for n in db.sequence():
             c.execute('INSERT OR IGNORE INTO seats(n) VALUES(?)',(n,))
-
+        # Older builds waited for a publisher reply. Preserve the audit record
+        # and all edits, but never block the next explicit local selection.
+        c.execute("""UPDATE seats SET pending='',info='' WHERE pending IN
+                     (SELECT id FROM requests WHERE kind='claim' AND state IN ('new','sent'))""")
+        c.execute("""UPDATE requests SET state='superseded'
+                     WHERE kind='claim' AND state IN ('new','sent')""")
 
     branches.install(db,cfg)
 
@@ -54,7 +59,7 @@ def local(c,n):
 
 
 def guard(c,n):
-    require(local(c,n),'Сначала возьмите эту часть в работу и синхронизируйте с Диском.')
+    require(local(c,n),'Нажмите «Взять в работу» или «Работать вместе».')
 
 
 def approval(c,n):
@@ -116,43 +121,6 @@ def transfer(db,c,kind,rows,device,name):
 
 
 def change(ctx,body):
-    # Pre-branch publishers arbitrate exclusive seats through work-* and ack.
-    # Never grant a seat optimistically or translate a join into a takeover.
-    if not ctx.peer:
-        return branches.change(ctx,body)
-    db=ctx.db
-    with db.tx(True) as c:
-        if not one(c,'SELECT 1 FROM streams'):
-            mode,items=body.get('mode'),body.get('targets')
-            require(not ctx.team.cfg['paused'],'Возобновите синхронизацию проекта.')
-            require(mode in ('claim','release'),'Совместный монтаж одной части требует обновления основного Mac.')
-            require(type(items) is list and 0<len(items)<=500,'Выберите фрагменты.')
-            targets=[]
-            seen=set()
-            for item in items:
-                n=item.get('n') if type(item) is dict else None
-                require(type(n) is int and n not in seen and n in db.sequence(),'Проверьте выбор.')
-                seen.add(n)
-                p=db.get(c,n)
-                seat=one(c,'SELECT * FROM seats WHERE n=?',(n,))
-                ref=stamp(db,c,n)
-                require(not item.get('root') and p['latest']==item.get('version') and
-                        ref['epoch']==item.get('epoch'),'Состав или версия изменились. Проверьте выбор.')
-                require(not seat['pending'] and not p['busy'] and not busy(c,n),'Дождитесь завершения работы.')
-                if mode=='claim':
-                    require(not p['approved'] and not seat['holder'],'Часть уже занята или утверждена.')
-                else:
-                    guard(c,n)
-                    require(seat['synced']>=ref['v'] and not one(c,
-                            "SELECT 1 FROM requests WHERE state IN ('new','sent') AND kind IN ('art','cut')"),
-                            'Сначала передайте монтаж и обложки на Диск.')
-                targets.append(ref)
-            request=task(c,ctx.team.cfg,mode,dict(targets=targets))
-            for n in seen:
-                c.execute("UPDATE seats SET pending=?,info='' WHERE n=?",(request,n))
-                db.log(c,n,'info','Жду подтверждения основного Mac.',db.get(c,n)['latest'])
-            ctx.team.wake.set()
-            return dict(pending=True,count=len(targets))
     return branches.change(ctx,body)
 
 
@@ -248,10 +216,36 @@ def queue_cut(c,job,vid,base,plan,slides):
     c.execute('INSERT INTO handovers(vid,base,plan) VALUES(?,?,?)',(vid,base,enc(dict(plan=plan,slides=slides))))
 
 
+def mirror_releases(sync,doc):
+    """Clear a pre-upgrade grant on the old publisher after an explicit release."""
+    device=sync.cfg['device']
+    targets=[p for p in doc['parts'] if not p.get('stream') and p.get('owner',{}).get('device')==device]
+    if not targets:
+        return
+    with sync.db.tx(True) as c:
+        for p in targets:
+            n=p['n']
+            s=branches.stream(c,n)
+            if not s or branches.ticket(s,device):
+                continue
+            epoch=p['owner']['epoch']
+            ref=f'release-{n}-{epoch}'
+            if one(c,'SELECT 1 FROM requests WHERE ref=?',(ref,)):
+                continue
+            if not one(c,"""SELECT 1 FROM journal j,json_each(j.body,'$.targets') t
+                        WHERE j.kind='release' AND j.state='seen' AND json_extract(j.body,'$.device')=?
+                          AND json_extract(t.value,'$.n')=? AND json_extract(t.value,'$.root')=?""",
+                       (device,n,s['root'])):
+                continue
+            target=dict(n=n,epoch=epoch,v=p['version']['v'],sha=p['version']['film']['sha'])
+            task(c,sync.cfg,'release',dict(targets=[target]),ref=ref)
+
+
 def local_cuts(sync,remote):
     import collaboration as co
     db=sync.db
     doc=load(db.DATA/'peer-state.json')
+    mirror_releases(sync,doc)
     with db.tx() as c:
         versions=select(c,"""SELECT h.base,h.vid,h.plan,j.id AS task FROM handovers h
                     JOIN jobs j ON j.output=h.vid AND j.kind='edit' AND j.state='done'
@@ -301,7 +295,8 @@ def queue_art(ctx,c,selected,token):
 def progress(sync):
     # A heartbeat never asks a different Mac to perform work.
     with sync.db.tx(True) as c:
-        for s in select(c,"SELECT * FROM seats WHERE holder=? AND pending=''",(sync.cfg['device'],)):
+        for s in select(c,"""SELECT * FROM seats WHERE holder=? AND pending=''
+                           AND NOT EXISTS (SELECT 1 FROM streams WHERE streams.n=seats.n)""",(sync.cfg['device'],)):
             n=s['n']
             j=one(c,"SELECT state,provider FROM jobs WHERE n=? AND state IN ('running','queued') AND kind='edit' ORDER BY id LIMIT 1",(n,))
             stage,engine=(j['state'],j['provider']) if j else ('','')
@@ -315,10 +310,7 @@ def progress(sync):
 
 
 def send(sync,remote):
-    with sync.db.tx() as c:
-        legacy=not one(c,'SELECT 1 FROM streams')
-    if legacy:
-        progress(sync)
+    progress(sync)
     local_cuts(sync,remote)
     db=sync.db
     with db.tx() as c:

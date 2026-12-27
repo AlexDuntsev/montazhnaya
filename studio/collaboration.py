@@ -15,6 +15,7 @@ import providers
 import batches
 import ownership
 import branches
+import parallel
 from reviewdb import Conflict, require, load, atomic_json, now, enc, sha, one
 
 FORMAT = 'montazhnaya/1'
@@ -212,23 +213,22 @@ def receive(db,config,doc,filename):
             return False
         p=db.get(c,n)
         new=[]
-        current=True
+        state='received' if config['role']=='peer' else 'draft'
         for row in doc['notes']:
             v=db.one(c,'SELECT * FROM versions WHERE n=? AND sha=? ORDER BY v=? DESC LIMIT 1',
                      (n,row['sha'],valid_int(row['v'],999999,1)))
-            require(v,'Не удалось сопоставить замечание с версией. Нужна проверка на основном Mac.')
+            require(v,'Сначала синхронизируйте версию замечания.')
             lane,at,end,text,nonce=note_fields(row,v)
-            current = current and v['id']==p['latest']
             src=db.source_for(v,lane,at,c)
-            ins=c.execute("""INSERT OR IGNORE INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,whole)
-                             VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                          (n,v['id'],lane,at,end,src,text,now(),nonce,who,int(row.get('whole')==1)))
+            ins=c.execute("""INSERT OR IGNORE INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,whole,state)
+                             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                          (n,v['id'],lane,at,end,src,text,now(),nonce,who,int(row.get('whole')==1),state))
             if ins.rowcount:
                 new.append(ins.lastrowid)
         c.execute('INSERT INTO received(name) VALUES(?)',(filename,))
         if not new:
             return False
-        db.log(c,n,'note',f'{who} · правок {len(new)}. Передано владельцу части.',p['latest'])
+        db.log(c,n,'note',f'{who} · правок {len(new)}. Можно выбрать в «Правках».',p['latest'])
         return False
 
 
@@ -255,7 +255,7 @@ def queue_batch(db, config, body):
     with db.tx(True) as c:
         p=db.get(c,n)
         require(p['latest']==body['version'],'Откройте свежую версию. Исходные таймкоды сохранятся.')
-        ids=[r[0] for r in c.execute("SELECT id FROM notes WHERE n=? AND state='draft' ORDER BY id LIMIT 500",(n,))]
+        ids=[r[0] for r in c.execute("SELECT id FROM notes WHERE n=? AND state='draft' AND author IS NULL ORDER BY id LIMIT 500",(n,))]
         enqueue(db,config,c,n,ids)
     return {}
 
@@ -270,7 +270,8 @@ def send_pending(db, remote):
             c.execute('UPDATE exchange SET sent=1 WHERE name=?',(row['name'],))
             c.executemany("UPDATE notes SET state='delivered' WHERE nonce=? AND state='sending'",
                           [(r['nonce'],) for r in doc['notes']])
-            db.log(c,doc['n'],'sent','Правки на Диске. Ожидаю основной Mac.')
+            c.execute('INSERT OR IGNORE INTO received(name) VALUES(?)',(row['name'],))
+            db.log(c,doc['n'],'sent','Замечания на Диске. Монтаж можно начать в «Правках».')
 
 
 def mirror_version(db,c,pub):
@@ -305,17 +306,24 @@ def mirror_version(db,c,pub):
     return vid
 
 
-def receive_stream(db,c,pub):
+def receive_stream(db,c,config,pub):
     """The host can change the approval boundary, never replace local work by number."""
     n=pub['n']
     seed=pub.get('stream')
     old=branches.stream(c,n)
     if not seed:
+        if parallel.active(old):
+            parallel.snapshot(db,c,pub,old)
         return bool(old)
     if old and old['root']==seed['root']:
         require(json.loads(old['seed'])==seed,'Изменилось начало ветки.')
         return True
     v=verify_media(pub['version'])
+    if not old and seed.get('parallel') and db.get(c,n)['latest'] and not db.get(c,n)['approved']:
+        # Linear cuts predate the journal. Rebuild them from verified versions
+        # before replay, or a late guest would lose the publisher's side.
+        parallel.start(db,c,config,n,seed,published_seed=seed)
+        return True
     base=db.one(c,'SELECT * FROM versions WHERE n=? AND sha=?',(n,seed['sha']))
     if not base:
         require(v['film']['sha']==seed['sha'],'Не хватает исходной версии ветки.')
@@ -339,7 +347,8 @@ def restore_exclusive(c,doc,has_operations):
     Retire only unused, initial stream pointers. Keep editions, nodes, local
     notes and all versions. Never discard concurrent work or its ownership.
     """
-    if any(p.get('stream') for p in doc['parts']) or not one(c,'SELECT 1 FROM streams'):
+    if any(p.get('stream') for p in doc['parts']) or not one(c,
+            "SELECT 1 FROM streams WHERE json_extract(seed,'$.parallel') IS NULL"):
         return
     require(all('owner' in p for p in doc['parts']),'В проекте отсутствуют данные об участниках.')
     if (has_operations or one(c,'SELECT 1 FROM journal') or
@@ -348,7 +357,7 @@ def restore_exclusive(c,doc,has_operations):
             one(c,"SELECT 1 FROM seats WHERE pending!=''") or
             one(c,"SELECT 1 FROM requests WHERE state IN ('new','sent')")):
         raise ActiveBranches('Ветки сохранены. Для обмена синхронизируйте обновлённое приложение на основном Mac.')
-    c.execute('DELETE FROM streams')
+    c.execute("DELETE FROM streams WHERE json_extract(seed,'$.parallel') IS NULL")
 
 
 def apply_state(db,config,doc,has_operations=False):
@@ -369,7 +378,7 @@ def apply_state(db,config,doc,has_operations=False):
             awaiting=local_owner and db.one(c,"SELECT id FROM requests WHERE kind='art' AND state IN ('new','sent')")
             if not awaiting:
                 c.execute('UPDATE parts SET cover=? WHERE n=?',(cover,n))
-            if receive_stream(db,c,pub):
+            if receive_stream(db,c,config,pub):
                 continue
             p=db.get(c,n)
             vid=mirror_version(db,c,pub)
@@ -512,6 +521,22 @@ class Sync:
             self.activity=''
             self.cycle.release()
 
+    def suggestions(self,remote,rows):
+        """Receive submitted notes on every Mac, independently of the publisher."""
+        db=self.db
+        with db.tx() as c:
+            known={r[0] for r in c.execute('SELECT name FROM received')}
+        for name in sorted(set(rows)-known):
+            match=POST.fullmatch(name)
+            if match is None or rows[name]>io.LIMIT:
+                continue
+            try:
+                receive(db,self.cfg,remote.read('Сессии/'+name,match[2]),name)
+            except io.TransferError:
+                raise
+            except (KeyError,ValueError,TypeError,Conflict,db.Conflict):
+                self.issue='Есть замечание без подходящей версии. Остальные части продолжают синхронизацию.'
+
     def share(self,remote):
         db=self.db
         first=not self.state.get('ready')
@@ -521,19 +546,7 @@ class Sync:
             rows=remote.listing('Сессии')
             rows=branches.exchange(self,remote,rows) or rows
             ownership.inbound(self,remote,rows)
-            with db.tx() as c:
-                known={r[0] for r in c.execute('SELECT name FROM received')}
-            for name in sorted(set(rows)-known):
-                match=POST.fullmatch(name)
-                if match is None or rows[name]>io.LIMIT:
-                    continue
-                try:
-                    msg=remote.read('Сессии/'+name,match[2])
-                    kick=receive(db,self.cfg,msg,name)
-                    if kick and self.ctx.jobs:
-                        self.ctx.jobs.kick()
-                except (KeyError,ValueError,TypeError,Conflict,db.Conflict):
-                    self.issue='Есть замечание без подходящей версии. Остальные части продолжают синхронизацию.'
+            self.suggestions(remote,rows)
         if not first and not self.issue:
             branches.close_requested(self)
         doc,files=packet(db,self.cfg,self.cache,covers=first)
@@ -571,7 +584,7 @@ class Sync:
                 yield 0,remote.read(io.ROOT)
             return
         with self.db.tx() as c:
-            branched=bool(one(c,'SELECT 1 FROM streams'))
+            branched=bool(one(c,"SELECT 1 FROM streams WHERE json_extract(seed,'$.parallel') IS NULL"))
         if saved and (not branched or any(p.get('stream') for p in saved['parts'])):
             return
 
@@ -598,7 +611,7 @@ class Sync:
         last=self.state.get('counter',0)
         history=sorted((int(m[1]),m[2],name) for name in rows if (m:=HEAD.fullmatch(name))
                        and rows[name]<=io.LIMIT)
-        has_operations=any(branches.ENTRY.fullmatch(name) for name in rows)
+        has_operations=any(name.startswith('branch-') and branches.ENTRY.fullmatch(name) for name in rows)
         def snapshots():
             yield from self.previous_states(remote,history,last)
             for stamp,digest,name in history:
@@ -621,7 +634,8 @@ class Sync:
         if blocked:
             raise blocked
 
-        branches.exchange(self,remote,rows)
+        rows=branches.exchange(self,remote,rows) or rows
+        self.suggestions(remote,rows)
         ownership.send(self,remote)
         send_pending(db,remote)
 

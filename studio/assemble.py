@@ -141,7 +141,7 @@ def assemble(j):
    else:
     args+=['-map','0:v:0']
     if not reuse:args+=['-vf','settb=1/30,setpts=N']
-   args+=['-map','1:a:0','-map_metadata','-1','-map_chapters','2','-metadata','title='+PROJECT,'-c:a','aac','-b:a','256k']
+   args+=['-map','1:a:0','-map_metadata','2','-map_chapters','2','-metadata','title='+PROJECT,'-c:a','aac','-b:a','256k']
    if reuse:args+=['-c:v','copy']
    else:args+=['-c:v','libx264','-preset','veryfast','-crf','16','-pix_fmt','yuv420p','-threads','5','-r','30','-g','60']
    args+=['-movflags','+faststart',movie]

@@ -258,7 +258,9 @@ function renderNotes(){
  }
  if(data.cloud&&!mine(part)&&!part.approved){
   $('outbox').innerHTML=observerActions(part);
-  $('suggest').onclick=()=>post('suggest',{},'Замечания для команды сохранены');
+  bindTakeover(part);
+  $('startHere').onclick=enterEditor;
+  if($('suggest'))$('suggest').onclick=()=>post('suggest',{},'Замечания для команды сохранены. Монтаж не запущен.');
   return
  }
  if(part.error){
@@ -269,16 +271,18 @@ function renderNotes(){
   const outcome=part.jobs.some(x=>x.kind==='merge')?'Собираю весь выпуск':part.jobs.some(x=>x.kind==='release')?'Сохраняю чистовой файл':part.jobs.some(x=>x.kind==='publish')?'На Mac готово. Отправляю на Диск':part.uploaded===part.latest&&!data.generic?'Финал сохранён на Mac и Диске':part.error?.kind==='release'?'Утверждено для сборки':'Финал сохранён на Mac';
   box+='<p class="approved-info">'+icon('ok')+outcome+'</p><button class="linkbtn" id="reopen">'+icon('undo')+'Вернуть на доработку</button>'
  }else{
-  if(incoming().some(z=>z.p.n===part.n))box+='<button class="linkbtn" id="receivedHere">Выбрать правки команды</button>';
+  const received=data.cloud?teamNotes(part).length:0;
+  if(received)box+='<button class="'+(open?'linkbtn':'send')+'" id="receivedHere">Выбрать правки команды · '+received+'</button>';
   if(sent)box+='<p>На правке · '+sent+'. Можно продолжать просмотр.</p>';
   if(j)box+='<button class="linkbtn" id="cancelJob">'+icon('undo')+'Вернуть из очереди</button>';
   if(!latest())box+='<p>Для отправки открой последнюю версию. Таймкоды этой версии сохранятся.</p>';
-  box+='<button id="submit" class="send" '+(!open||!latest()?'disabled':'')+'>'+icon('send')+'Отправить на правку'+(open?' · '+open:'')+'</button>';
+  if(open)box+='<button id="submit" class="send" '+(!latest()?'disabled':'')+'>'+icon('send')+'Отправить на правку · '+open+'</button>';
   if(open&&latest()&&!isPeer()&&!blockedForReview(part)&&open===part.drafts)box+='<button id="submitApprove" class="linkbtn">'+icon('check')+'Исправить и утвердить</button>';
-  else if(!sent)box+='<p>Собери замечания за просмотр и отправь их вместе.</p>';
+  else if(!sent&&!received)box+='<p>Собери замечания за просмотр и отправь их вместе.</p>';
  }
- $('outbox').innerHTML=box;
- if($('receivedHere'))$('receivedHere').onclick=teamInbox;
+ $('outbox').innerHTML=(data.cloud?takeoverRow(part):'')+box;
+ if(data.cloud)bindTakeover(part);
+ if($('receivedHere'))$('receivedHere').onclick=()=>teamInbox(part.n);
  if($('submit'))$('submit').onclick=()=>send(false);
  if($('submitApprove'))$('submitApprove').onclick=()=>send(true);
  if($('reopen'))$('reopen').onclick=reopen;
@@ -306,7 +310,7 @@ function send(approve){
  if(!mine(part))return;
  let text='<p><b>'+number(n)+' · '+esc(part.title)+'</b></p><p>Твоих замечаний — '+personalCount(part)+'. Сессия '+esc(engineName(part))+' возьмёт их в работу, когда завершит текущий монтаж. Можно сразу смотреть другой фрагмент.</p>';
  if(approve)text+='<p>После выполнения этих правок версия будет утверждена без повторного просмотра. Если появятся новые замечания или параллельная версия, монтаж останется на проверке.</p>';
- confirmAction(approve?'Исправить и утвердить?':'Передать замечания?',text,approve?'Исправить и утвердить':'Отправить',()=>post('submit',{approve},'Замечания переданы в сессию '+number(n),()=>setTab(true)))
+ confirmAction(approve?'Исправить и утвердить?':'Запустить монтаж на этом Mac?',text,approve?'Исправить и утвердить':'Начать монтаж',()=>post('submit',{approve},'Замечания переданы в сессию '+number(n),()=>setTab(true)))
 }
 function reopen(){confirmAction('Вернуть на доработку?','<p>Предыдущий финал останется в истории. Для общей сборки понадобится новое утверждение.</p>','Вернуть',()=>post('reopen',{},'Фрагмент открыт для правок',()=>setTab(false)))}
 $('accept').onclick=async()=>{

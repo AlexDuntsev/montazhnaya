@@ -13,6 +13,9 @@ def notice(j,body):
   if not c.execute("UPDATE jobs SET detail=? WHERE id=? AND state='running'",(body,j['id'])).rowcount:return
   log(c,j['n'],'work',body,j['version'])
 def execute(j,prompt,cwd=ROOT,resume=True):
+ # External SSDs are often linked into the project. Give the CLI and its
+ # subprocess the same physical working directory, including on resume.
+ cwd=Path(cwd).resolve(strict=True)
  n=j['n'];jobdir=DATA/'jobs'/str(j['id']);jobdir.mkdir(exist_ok=True,parents=True)
  key=j.get('provider','codex') if resume or j.get('kind')=='resolve' else 'codex'
  require(key in providers.NAMES,'Неизвестный провайдер монтажа.')

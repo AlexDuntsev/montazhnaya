@@ -79,6 +79,10 @@ def legacy_intro_test(ctx):
   folder=Path(tmp)
   joined=folder/'intro-v02/joined.mp4'
   dbx.clone(film['raw'],joined)
+  with av.open(joined) as review:
+   chapters=review.chapters()
+   assert [ch['metadata']['title'] for ch in chapters]==['Монтаж','Исходник']
+   assert [round(ch['start']*float(ch['time_base'])*30) for ch in chapters]==[0,film['frames']]
   raw=folder/'Монтаж и RAW/00 Интро.mp4'
   current=folder/'Текущий тест/00 Интро.mp4'
   dbx.clone(original['raw'],raw)
@@ -156,6 +160,9 @@ def run():
  assert fc.find('.//sequence').attrib['duration']=='76/30s'
  assert all(r.attrib['src'].startswith('file:')and 'raw.mp4'not in r.attrib['src']for r in fc.findall('.//media-rep'))
  with av.open(meta['path'])as c:
+  chapters=c.chapters()
+  assert [ch['metadata']['title'] for ch in chapters]==[x.title(n) for n in meta['sequence']]
+  assert [round(ch['start']*float(ch['time_base'])*30) for ch in chapters]==[0,20,40]
   seq=list(c.decode(video=0));assert len(seq)==76
   assert all(round(t.time*30)==i for i,t in enumerate(seq))
   for i in [0,19,20,39,40,47,75]:
@@ -175,6 +182,10 @@ def run():
  assert len(library.catalog()['projects'])==2+int(db.HAS_PITCH)
  if '--blank'in sys.argv:assert not db.HAS_PITCH and ''not in library.CASES and not db.ROOT.exists()
  http_check(ctx,other)
+ from test_branches import test_direct,test_publisher_changes
+ test_publisher_changes(create(),CASE/"Старая публикация",await_jobs)
+ test_direct(create(),CASE/"Сразу",await_jobs,False)
+ test_direct(create(),CASE/"Старый проект",await_jobs,True)
  from test_team import test_team,test_mixed_history
  test_mixed_history(create(),CASE/'Смена формата')
  test_team(create(),CASE/'Диск',await_jobs)
