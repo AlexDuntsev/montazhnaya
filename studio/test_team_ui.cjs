@@ -479,3 +479,30 @@ test('owner sees Astra high and optional second opinion only for an active local
  assert.equal(get('advisorSwitch'),null);
  assert.doesNotMatch(get('engines').textContent,/Astra/);
 });
+
+test('two v09 cuts have distinct actions, even when timestamps match',t=>{
+ const {w,get,dom}=editor();t.after(()=>dom.window.close());
+ const old={id:52,v:9,label:'v09',stamp:new Date(2026,11,27,13,31).getTime(),frames:3924};
+ const current={...old,id:55,v:10,stamp:new Date(2026,11,27,13,52).getTime()};
+ Object.assign(w.part,{latest:55,versions:[current,old]});
+ const other=w.data.parts[1];
+ other.versions=[{...old}];
+ let confirmation,opened;
+ Object.assign(w,{version:old,menus(){},prose:()=>'',lastV:p=>p.versions.find(x=>x.id===p.latest),
+  route:x=>x,assignmentTarget:()=>({}),openPart:(n,id)=>opened=id??w.part.latest,
+  confirmAction:(title,body)=>confirmation={title,body}});
+ w.eval(fs.readFileSync('studio/web/revisions.js','utf8')+'\n window.distinguishVersions=distinguishVersions;distinguishVersions(data.parts);historyActions();');
+ assert.equal(other.versions[0].label,'v09');
+ assert.equal(current.label,'v09 · 13:52');
+ assert.equal(old.label,'v09 · 13:31');
+ assert.ok(get('latest').textContent.includes(current.label));
+ get('latest').click();
+ assert.equal(opened,55);
+ assert.equal(get('history').querySelectorAll('[data-restore]').length,1);
+ get('oldver').querySelector('.restoreLink').click();
+ assert.ok(confirmation.title.includes(old.label));
+ assert.ok(confirmation.body.includes(current.label));
+ other.versions.push({...other.versions[0],id:99});
+ w.eval('distinguishVersions(data.parts)');
+ assert.notEqual(other.versions[0].label,other.versions[1].label);
+});

@@ -1,5 +1,26 @@
 "use strict";
 
+// Only annotate the fresh UI snapshot. Shared edition numbers and media names
+// must stay unchanged when two cuts have the same number.
+function distinguishVersions(parts){
+ for(const p of parts){
+  const groups=new Map();
+  for(const x of p.versions||[]){
+   if(!groups.has(x.label))groups.set(x.label,[]);
+   groups.get(x.label).push(x);
+  }
+  for(const [label,rows] of groups){
+   if(rows.length<2)continue;
+   const times=rows.map(x=>new Date(x.stamp).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}));
+   rows.forEach((x,i)=>{
+    const time=times[i];
+    const suffix=times.indexOf(time)===times.lastIndexOf(time)?time:time+' №'+x.id;
+    x.label=label+' · '+suffix;
+   });
+  }
+ }
+}
+
 function historyActions() {
  const old=version.id!==part.latest;
  const lock=part.busy||part.jobs.some(j=>j.id)||part.fork||part.owner?.loading||part.owner?.pending;

@@ -51,7 +51,9 @@ async function refresh(force=false){
    return
   }
   if(!res.ok)throw Error('Сервис пока недоступен');
-  let s=await res.json();if(index!==query)return;stamp=res.headers.get('ETag');data=s;
+  let s=await res.json();if(index!==query)return;
+  distinguishVersions(s.parts||[]);
+  stamp=res.headers.get('ETag');data=s;
   if(offline){offline=false;toast('Связь восстановлена')}
   localStorage.setItem('montage-project',projectKey);
   header();
