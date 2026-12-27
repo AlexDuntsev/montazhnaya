@@ -17,6 +17,10 @@ def execute(j,prompt,cwd=ROOT,resume=True):
  # subprocess the same physical working directory, including on resume.
  cwd=Path(cwd).resolve(strict=True)
  n=j['n'];jobdir=DATA/'jobs'/str(j['id']);jobdir.mkdir(exist_ok=True,parents=True)
+ if j.get('kind') in ('edit','resolve'):
+  import styleguide
+  dbmod=sys.modules[__package__+'.reviewdb' if __package__ else 'reviewdb']
+  prompt+=styleguide.prepare(dbmod,j,jobdir if cwd==ROOT.resolve() else cwd)
  key=j.get('provider','codex') if resume or j.get('kind')=='resolve' else 'codex'
  require(key in providers.NAMES,'Неизвестный провайдер монтажа.')
  name=providers.NAMES[key]

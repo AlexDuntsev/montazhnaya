@@ -206,7 +206,8 @@ function progressCard(p){
   const count=sent.filter(z=>z.job===job.id).length;
   const queued=active?tasks.filter(j=>j.state==='queued').length:0;
   return status(active?'editing':'queued',[label,engine,count||null].filter(Boolean).join(' · '))+
-   (queued?'<p>Ещё в очереди · '+queued+'</p>':'')
+   (queued?'<p>Ещё в очереди · '+queued+'</p>':'')+
+   (job.previousGuide?'<p>Стиль изменился после запуска. Новые правила получит следующая сессия.</p>':'')
  }
  if(p.error)return status('failed','Монтаж остановлен');
  if(sent.length)return status('editing','В работе у команды · '+sent.length);
@@ -334,6 +335,7 @@ function teamHeader(){
  $('provider').querySelector('span').textContent=engineName(mine(part)?part:null);
  $('provider').title='На этом Mac · '+engineName(mine(part)?part:null);
  $('bulk').disabled=!data?.parts?.length;
+ guideHeader();
  const count=incoming().length;
  $('inbox').hidden=!count;
  $('inbox').querySelector('span').textContent=count;
@@ -591,6 +593,123 @@ window.massEdit=()=>{
  list();edit.focus()
 };
 $('bulk').onclick=massEdit;
+
+// The guide is an explicit choice, independent of ownership and draft submission.
+function guideHeader(){
+ const rules=data?.guide?.rules||[],button=$('styleGuide');
+ button.disabled=!data?.parts?.length;
+ button.querySelector('span').textContent=rules.some(x=>x.conflict)?'Сверить':new Set(rules.map(x=>x.key)).size||'';
+ button.classList.toggle('needsReview',rules.some(x=>x.conflict));
+ if($('dialog').open&&$('guideList')){
+  $('guideDelivery').textContent=guideDelivery();
+  $('guideRefresh').hidden=$('guideList').dataset.stamp===data.guide?.stamp
+ }
+}
+function guideDelivery(){
+ if(!data.cloud)return 'Правила этого проекта';
+ if(data.guide?.pending)return 'Сохранено на Mac · ждёт синхронизации';
+ if(!data.cloud.last||data.cloud.paused||data.cloud.error||!data.cloud.authorized)return 'Локальная копия · Диск недоступен';
+ return 'Общий проект · Google Диск'
+}
+function guidePanel(){
+ if(!part||!version||!pauseForTools())return;
+ const {rules=[],stamp=''}=data.guide||{};
+ const groups=new Map();
+ for(const r of rules){
+  if(!groups.has(r.key))groups.set(r.key,[]);
+  groups.get(r.key).push(r)
+ }
+ const card=(r,i)=>{
+  const pin=r.pin;
+  const src=pin?number(pin.n)+' · '+pin.label+' · '+tc(pin.at,true):'';
+  return '<article class="guideRule'+(r.conflict?' conflict':'')+'">'+
+   (pin?'<button data-zoom="'+i+'" class="guideImage" title="Увеличить кадр"><img alt="Кадр '+esc(src)+'" src="'+esc(route('/media/guide/'+r.rev))+'"><small>'+esc(src)+'</small></button>':'')+
+   '<div><p>'+esc(r.text||'Правило снято')+'</p><div class="row"><small>'+esc(r.by)+'</small>'+
+   '<button class="plain" data-change="'+i+'">'+(r.conflict?'Выбрать вариант':'Изменить')+'</button></div></div></article>'
+ };
+ let cards='';
+ for(const group of groups.values()){
+  if(group.length>1)cards+='<p class="warn">Два редактора изменили одно правило. Выбери вариант для следующих сессий.</p>';
+  cards+=group.map(r=>card(r,rules.indexOf(r))).join('')
+ }
+ const ok=rules.some(r=>!r.conflict);
+ panel('Стиль выпуска','<div class="teamform guideForm">'+
+  '<div class="row"><div><b>Для всех частей</b><p class="hint" id="guideDelivery">'+esc(guideDelivery())+'</p></div><div class="grow"></div><button class="primary" id="guideNew">+ Правило</button></div>'+
+  '<p>Каждая новая сессия получает эти правила и кадры. Уже запущенные задачи и готовые версии сохраняются.</p>'+
+  '<button class="secondary" id="guideRefresh" hidden>Обновить список правил</button>'+
+  '<div id="guideList" data-stamp="'+esc(stamp)+'">'+(cards||'<div class="guideEmpty">Закрепи общий приём монтажа. Например, где размещать подпись и как показывать реакцию. К правилу можно добавить кадр из монтажа.</div>')+'</div>'+
+  (ok?'<div class="row guideFoot"><small>Нужно обновить готовый монтаж?</small><div class="grow"></div><button class="secondary" id="guideBatch">Выбрать части</button></div>':'')+'</div>','wide');
+ $('guideNew').onclick=()=>guideForm(null,[]);
+ $('guideRefresh').onclick=guidePanel;
+ $('guideList').onclick=e=>{
+  const change=e.target.closest('[data-change]'),zoom=e.target.closest('[data-zoom]');
+  if(change){const r=rules[+change.dataset.change];guideForm(r,groups.get(r.key))}
+  if(zoom){
+   const r=rules[+zoom.dataset.zoom];
+   panel('Кадр из монтажа','<div class="teamform guideForm"><img class="guideLarge" alt="Образец" src="'+esc(route('/media/guide/'+r.rev))+'"><p>'+esc(r.text)+'</p><button class="secondary" id="guideBack">К правилам</button></div>','wide');
+   $('guideBack').onclick=guidePanel
+  }
+ };
+ if($('guideBatch'))$('guideBatch').onclick=()=>{
+  massEdit();
+  if(!$('batchText'))return;
+  $('batchText').value='Сверь оформление с правилами и образцами из стиля выпуска. Исправь только расхождения. Сохрани речь, исходные реакции, монтаж и звук в остальных местах.';
+  $('batchText').oninput()
+ }
+}
+function guideForm(rule,group){
+ const target={n,version:version.id},at=raw()?null:frame();
+ const pinned=rule?.pin;
+ const label=at==null?'Для примера открой «Монтаж»':'Прикрепить кадр · '+number(n)+' · '+version.label+' · '+tc(at,true);
+ const deleted=rule&&!rule.text;
+ const shared=data.cloud?'Правило и прикреплённый кадр увидит команда на Диске.':'Правило сохранится в этом проекте.';
+ panel(rule?.conflict?'Объединить изменения':rule?'Изменить правило':'Новое правило',
+  '<div class="teamform guideForm"><p>'+shared+' Сохранение не запускает монтаж.</p>'+
+  (deleted?'<p>Выбран вариант с удалением этого правила.</p>':
+   '<label>Что должно повторяться во всех частях<textarea rows="5" maxlength="2000" id="guideText" placeholder="Например, показывай подсказку в правом нижнем углу"></textarea></label>'+
+   (pinned?'<label class="optin"><input type="checkbox" checked id="guideKeep">Оставить прежний образец</label>':'')+
+   '<label class="optin"><input type="checkbox" id="guidePin" '+(at==null?'disabled':'')+'>'+esc(label)+'</label><img hidden alt="Образец правила" id="guidePreview">')+
+  '<p class="warn" id="guideError" hidden role="status"></p><div class="row guideFoot"><button class="plain" id="guideBack">Назад</button>'+
+  (rule&&!rule.conflict?'<button class="plain" id="guideDrop">Убрать</button>':'')+
+  '<div class="grow"></div><button class="primary" id="guideSave">'+(deleted?'Убрать правило':'Сохранить')+'</button></div></div>');
+ const edit=$('guideText'),save=$('guideSave'),pin=$('guidePin'),keep=$('guideKeep'),preview=$('guidePreview');
+ $('guideBack').onclick=guidePanel;
+ if(edit){
+  edit.value=rule?.text||'';
+  edit.oninput=()=>{save.disabled=!edit.value.trim()};
+  const previewFrame=()=>{
+   preview.hidden=true;
+   if(keep?.checked){preview.src=route('/media/guide/'+rule.rev);preview.hidden=false}
+   else if(pin.checked&&v.videoWidth&&n===target.n&&version.id===target.version&&frame()===at){
+    try{preview.src=imagePreview(v);preview.hidden=false}catch{}
+   }
+  };
+  if(keep)keep.onchange=()=>{if(keep.checked)pin.checked=false;previewFrame()};
+  pin.onchange=()=>{if(pin.checked&&keep)keep.checked=false;previewFrame()};
+  edit.oninput();previewFrame();edit.focus()
+ }
+ async function apply(remove){
+  if(pending)return;
+  const body={...target,text:edit?.value.trim()||'',remove};
+  if(rule){body.key=rule.key;body.parents=group.map(r=>r.rev)}
+  if(!remove&&pin?.checked&&at!=null)body.frame=at;
+  else if(!remove&&keep?.checked)body.keep=rule.rev;
+  save.disabled=true;if($('guideDrop'))$('guideDrop').disabled=true;
+  const ok=await post('guide',body,remove?'Правило убрано':'Стиль выпуска сохранён');
+  if($('guideSave')!==save||!$('dialog').open)return;
+  if(ok)guidePanel();
+  else{
+   save.disabled=false;if($('guideDrop'))$('guideDrop').disabled=false;
+   warn('guideError',$('toast').textContent)
+  }
+ }
+ save.onclick=()=>apply(!!deleted);
+ if($('guideDrop'))$('guideDrop').onclick=()=>{
+  $('guideDrop').textContent='Убрать для всех';
+  $('guideDrop').onclick=()=>apply(true)
+ }
+}
+$('styleGuide').onclick=guidePanel;
 
 // Keep the review player paused while comparing. Only one version is audible.
 function renderFork(){

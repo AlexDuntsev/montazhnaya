@@ -49,6 +49,13 @@ def http_check(ctx,other):
    assert res.status==200 and state['key']==ctx.key and state['final']['frames']==72
    assert get('/api/state'+q,**{'If-None-Match':res.headers['ETag']})[0].status==304
    assert get('/api/state'+q,**{'X-Pitch-Request':''})[0].status==403
+   sample_rule=dict(action='guide',text='Две камеры',n=0,version=state['parts'][0]['latest'],frame=3)
+   assert get('/api/action'+q,sample_rule)[0].status==200
+   key=ctx.snapshot()['guide']['rules'][0]['rev']
+   assert get('/media/guide/'+key+q)[1].startswith(b'\xff\xd8')
+   assert get('/media/guide/'+key+'?project='+other.key)[0].status==404
+   assert get('/api/action'+q,dict(sample_rule,frame=999999))[0].status==409
+   assert not other.snapshot()['guide']['rules']
    assert get('/media/final?project='+other.key)[0].status==404
    assert get('/media/final'+q,Range='bytes=12-17')[0].status==206
    vid=state['parts'][0]['latest'];c=ctx.db
@@ -182,7 +189,8 @@ def run():
  assert len(library.catalog()['projects'])==2+int(db.HAS_PITCH)
  if '--blank'in sys.argv:assert not db.HAS_PITCH and ''not in library.CASES and not db.ROOT.exists()
  http_check(ctx,other)
- from test_branches import test_direct,test_publisher_changes
+ from test_branches import test_direct,test_publisher_changes,test_guide
+ test_guide(create(),CASE/'Общее оформление')
  test_publisher_changes(create(),CASE/"Старая публикация",await_jobs)
  test_direct(create(),CASE/"Сразу",await_jobs,False)
  test_direct(create(),CASE/"Старый проект",await_jobs,True)

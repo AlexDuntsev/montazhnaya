@@ -550,12 +550,14 @@ class Sync:
                 self.issue='Есть замечание без подходящей версии. Остальные части продолжают синхронизацию.'
 
     def share(self,remote):
+        import styleguide
         db=self.db
         first=not self.state.get('ready')
         if first:
             remote.prepare()
         if not first:
             rows=remote.listing('Сессии')
+            styleguide.exchange(self,remote,rows)
             rows=branches.exchange(self,remote,rows) or rows
             ownership.inbound(self,remote,rows)
             self.suggestions(remote,rows)
@@ -573,6 +575,7 @@ class Sync:
             self.persist()
         if first:
             remote.write(io.ROOT,doc)
+            styleguide.exchange(self,remote,{})
             for p in doc['parts']:
                 p['version'].pop('cover',None)
         checksum=io.digest(io.encode(doc))
@@ -618,6 +621,7 @@ class Sync:
         yield from reversed(tail)
 
     def pull(self,remote):
+        import styleguide
         db=self.db
         rows=remote.listing('Сессии')
         last=self.state.get('counter',0)
@@ -646,6 +650,7 @@ class Sync:
         if blocked:
             raise blocked
 
+        styleguide.exchange(self,remote,rows)
         rows=branches.exchange(self,remote,rows) or rows
         self.suggestions(remote,rows)
         ownership.send(self,remote)

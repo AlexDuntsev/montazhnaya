@@ -182,6 +182,27 @@ header .teamtool svg,.bulkButton svg{width:17px;height:17px;stroke:currentColor;
 #outbox .editState.editing{color:#91d0ff}
 #outbox .editState.finished{color:var(--lime)}
 #outbox .handoffHint{color:#c2c4cd}
+#styleGuide span{margin-left:auto;color:var(--lav);font-size:12px}
+#styleGuide.needsReview span{color:var(--warn)}
+.guideForm b{font-size:14px}
+.guideForm small{font-size:12px;color:#b9bbc6;overflow-wrap:anywhere}
+.guideForm .row{flex-wrap:wrap}
+.guideForm .grow{flex:1}
+.guideForm #guideText{min-height:110px;max-height:34vh;resize:vertical;font-size:14px;line-height:1.55}
+#guideList{display:grid;gap:12px;max-height:min(48vh,510px);overflow:auto;overscroll-behavior:contain}
+.guideRule{display:flex;align-items:flex-start;padding:14px;gap:17px;border-radius:12px;border:1px solid #38393f;background:#212227}
+.guideRule.conflict{border-color:#9c7945}
+.guideRule>div{flex:1;min-width:0}
+.guideRule p{margin:0 0 12px;color:#ededf3;font-size:14px;line-height:1.5;overflow-wrap:anywhere;white-space:pre-wrap}
+.guideRule .row{justify-content:space-between}
+.guideImage{display:grid;width:31%;min-width:150px;gap:7px;cursor:zoom-in;text-align:left}
+.guideImage img,.guideLarge,#guidePreview{width:100%;aspect-ratio:16/9;object-fit:contain;background:#0b0b0c;border-radius:7px}
+.guideLarge{max-height:54vh}
+#guidePreview{max-height:21vh}
+.guideEmpty{padding:18px;border:1px dashed #51525a;border-radius:12px;font-size:14px;color:#cbcbd5}
+.guideFoot{border-top:1px solid var(--line);padding-top:15px}
+.teamform #guideDrop{color:#ffa5a1}
+@media(max-width:570px){.guideRule{flex-direction:column}.guideImage{width:100%}}
 .conversation .note .meta{flex-wrap:wrap;row-gap:2px;overflow-wrap:anywhere}
 .conversation .note .meta .received,.conversation .note .meta .delivered{color:#eac48d}
 @media(min-width:821px){

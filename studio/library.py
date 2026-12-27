@@ -1,7 +1,7 @@
 """One review database and job dispatcher per local project, served by the same loopback server."""
 import importlib,types,threading,math,logging,concurrent.futures,traceback
 import reviewdb as pitch
-import providers,collaboration,batches,ownership
+import providers,collaboration,batches,ownership,styleguide
 from reviewdb import Path,ROOT,DATA,SUPPORT,Conflict,require,enc,load,atomic_json,now,uuid,os,sys,re
 HOME=SUPPORT/'Проекты'
 HOME.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -49,6 +49,7 @@ class Context:
    self.importing=IMPORTS.submit(self.project.prepare,self.jobs)
  def snapshot(self):
   d=self.db.snapshot()
+  d['guide']=styleguide.snapshot(self,d)
   if self.team:
    d['cloud']=self.team.status()
    if self.peer:collaboration.peer_status(self.db,d)
@@ -63,6 +64,7 @@ class Context:
  def act(self,body):
   try:
    action=body.get('action')
+   if action=='guide':return styleguide.save(self,body)
    if action=='assignment':
     require(self.team,'Подключите проект к Диску.')
     return ownership.change(self,body)

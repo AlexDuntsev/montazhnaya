@@ -209,6 +209,33 @@ test('feedback tells delivery, a queued edit and an active session apart',t=>{
  assert.doesNotMatch(w.takeoverRow(w.part),/Перехватить|подтвер|Жду/);
 });
 
+test('guide pins only an explicit film frame and never dispatches feedback',async t=>{
+ const {w,get,dom}=editor(); t.after(()=>dom.window.close());
+ w.version={label:'v02',id:7};w.raw=()=>false;w.frame=()=>39;w.route=s=>s;
+ w.data.guide={rules:[],pending:false,stamp:'old'};
+ w.data.cloud.paused=true;
+ w.part.notes=[{state:'draft',text:'частное замечание'}];
+ w.updateTeam();
+ const calls=[];
+ w.post=async(action,body)=>{calls.push({action,body});return true};
+ get('styleGuide').click();
+ assert.doesNotMatch(get('dialogbody').textContent,/частное замечание/);
+ get('guideNew').click();
+ assert.equal(get('guideSave').disabled,true);
+ get('guideText').value='Справа внизу';get('guideText').dispatchEvent(new w.Event('input'));
+ assert.equal(get('guideSave').disabled,false);
+ assert.equal(get('guidePin').checked,false);
+ get('guidePin').click();
+ await get('guideSave').onclick();
+ assert.equal(calls.length,1);assert.equal(calls[0].action,'guide');
+ assert.equal(calls[0].body.frame,39);assert.equal(calls[0].body.version,7);
+ assert.equal(calls[0].body.text,'Справа внизу');
+ w.raw=()=>true;
+ get('styleGuide').click();get('guideNew').click();
+ assert.ok(!get('guidePin')||get('guidePin').disabled);
+ assert.equal(w.part.notes[0].state,'draft');
+});
+
 test('one click runs only this Mac’s delivered notes on the displayed version',async t=>{
  const {w,get,dom}=editor(true); t.after(()=>dom.window.close());
  w.version={id:1};w.setTab=()=>{};w.toast=()=>{};

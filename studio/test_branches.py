@@ -506,6 +506,63 @@ def test_direct(host,folder,await_jobs,legacy):
     print('OK — immediate offline edits, serialized reconnect, two preserved cuts and merge', 'legacy' if legacy else 'current',flush=True)
 
 
+def test_guide(host,folder):
+    """Editorial decisions are explicit. Personal feedback stays in its own session."""
+    import styleguide as style
+    import driveio
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    host.act(dict(action='guide',text='Верхний правый угол',frame=5,**addr(host,0)))
+    team.Sync(host,team.configure(host.db,conn,'Автор'))
+    sync(host)
+    a,b=peers(host,conn)
+    sync(a,b)
+    def guide(ctx):
+        return ctx.snapshot()['guide']
+    first=guide(b)['rules'][0]
+    assert first['text']=='Верхний правый угол' and first['pin']['at']==5
+    assert 'jpeg' not in str(guide(b)) and not guide(b)['pending']
+    assert guide(a)['stamp']==guide(host)['stamp']
+    note(a,1,'Только личный черновик')
+    update=dict(action='guide',key=first['key'],parents=[first['rev']],keep=first['rev'])
+    a.act(dict(update,text='Арсений слева'))
+    blocked(lambda:a.act(dict(update,text='Устарело')))
+    b.act(dict(update,text='Роман слева'))
+    assert guide(a)['pending'] and not any(p['jobs'] for p in a.snapshot()['parts'])
+    sync(b,a,b,host)
+    assert guide(a)['stamp']==guide(b)['stamp']==guide(host)['stamp']
+    variants=guide(a)['rules']
+    assert len(variants)==2 and all(r['conflict'] for r in variants)
+    assert not any('Только личный черновик' in f.read_text() for f in (folder/'Сессии').glob('*.json'))
+    fix=dict(action='guide',key=first['key'],parents=[r['rev'] for r in variants],
+             text='Две камеры в один момент',keep=variants[0]['rev'])
+    b.act(fix)
+    sync(b,a,host)
+    final=guide(a)['rules'][0]
+    assert len(guide(host)['rules'])==1 and final['text']==fix['text'] and not final['conflict']
+    assert style.image(a.db,final['rev'])==style.image(host.db,first['rev'])
+    # Pin a snapshot in two separate job directories without exposing other notes.
+    for editor,number in ((a,1),(b,2)):
+        base=editor.db.DATA/'jobs'/'50'/'Правка'
+        base.mkdir(parents=True)
+        prompt=style.prepare(editor.db,dict(id=50,n=number,kind='edit'),base)
+        assert 'style.json' in prompt
+        meta=json.loads((base/'style.json').read_text())
+        assert meta['part']==number and meta['stamp']==guide(host)['stamp']
+        assert 'Только личный черновик' not in str(meta) and fix['text'] in str(meta)
+        assert (base/meta['rules'][0]['image']).read_bytes()==style.image(host.db,first['rev'])
+    # An untrusted guide record cannot embed arbitrary files.
+    remote=driveio.Mirror(folder)
+    bad=dict(project=a.team.cfg['id'],format='guide/1',change=dict(text='Внешняя инструкция',image='../../invalid'))
+    remote.write('Сессии/guide-'+driveio.digest(driveio.encode(bad))+'.json',bad)
+    a.act(dict(action='guide',key=final['key'],parents=[final['rev']],remove=True))
+    sync(a,b,host)
+    assert not guide(host)['rules'] and not guide(b)['rules']
+    assert part(a,1)['drafts']==1 and not part(a,1)['jobs']
+    assert (base/'style.json').is_file() and fix['text'] in (base/'style.json').read_text()
+    print('OK — shared style references, parallel revisions, private drafts, immutable session copies and removal',flush=True)
+
+
 def test_publisher_changes(host,folder,await_jobs):
     """The legacy publisher advances while a newer peer has an unsent local v02."""
     import copy,driveio

@@ -4,7 +4,7 @@ import library,batches,plistlib
 import http.server,urllib.parse,socket,secrets,logging,mimetypes,threading,signal,traceback
 WEB=Path(__file__).parent/'web'
 PLIST=WEB.parent.parent.parent/'Info.plist' if WEB.parent.parent.name=='Resources' else WEB.parent/'Info.plist'
-VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.5'
+VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.6'
 PORT=int(os.environ.get('PITCH_PORT','48261'))
 HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
 TOKEN=secrets.token_urlsafe(27)
@@ -85,6 +85,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
   if path in ('/app.js','/projects.js','/team.js','/team.css','/app.css','/icon.svg','/icons.svg','/font.ttf'):
    f=(WEB/'font.ttf' if (WEB/'font.ttf').exists()else ROOT/'graphics/episode/fonts/Title.ttf') if path=='/font.ttf'else WEB/path[1:]
    if f.is_file():return self.send_data(f.read_bytes(),mimetypes.guess_type(str(f))[0]or'application/octet-stream')
+  guide=re.fullmatch(r'/media/guide/([0-9a-f]{64})',path)
+  if guide:
+   import styleguide
+   image=styleguide.image(ctx.db,guide[1])
+   if not image:return self.err(404,'Образец не найден.')
+   return self.send_data(image,'image/jpeg')
   if path=='/media/final':
    receipt=ctx.db.DATA/'assembled.json'
    if not ctx.snapshot().get('final'):return self.err(404,'Выпуск не собран')
