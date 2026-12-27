@@ -49,11 +49,11 @@ class Context:
    self.importing=IMPORTS.submit(self.project.prepare,self.jobs)
  def snapshot(self):
   d=self.db.snapshot()
-  d['guide']=styleguide.snapshot(self,d)
   if self.team:
    d['cloud']=self.team.status()
    if self.peer:collaboration.peer_status(self.db,d)
    ownership.view(self,d)
+  d['guide']=styleguide.snapshot(self,d)
   d['import']=self.status();d['key']=self.key
   out=self.db.DATA/'assembled.json'
   if out.exists():

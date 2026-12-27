@@ -6,6 +6,7 @@ in which Drive returns files nor a device's clock decides whose film survives.
 The publishing Mac alone opens/closes an edition in the project snapshot.
 """
 import collections
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import re
@@ -54,6 +55,8 @@ def install(db, cfg):
             "CREATE TABLE IF NOT EXISTS activity(n INTEGER,device TEXT,ticket TEXT,stage TEXT,engine TEXT,clock INTEGER,PRIMARY KEY(n,device))",
         ):
             c.execute(query)
+        if 'guide' not in {row[1] for row in c.execute('PRAGMA table_info(activity)')}:
+            c.execute('ALTER TABLE activity ADD COLUMN guide TEXT')
         c.execute("INSERT OR REPLACE INTO preferences VALUES('actor',?)",(cfg['name'],))
         c.execute('INSERT OR IGNORE INTO editions SELECT root,n,seed FROM streams')
         for n in db.sequence():
@@ -175,7 +178,7 @@ def taking(c,pending):
                 AND state IN ('out','seen') AND json_extract(body,'$.continueEditing')=1""",(pending,)))
 
 
-def change(ctx,body):
+def change(ctx,body,*,transaction=None):
     """Start work immediately, then fence previous editors after checking Drive."""
     db=ctx.db
     mode=body.get('mode')
@@ -184,7 +187,8 @@ def change(ctx,body):
     enter=mode in ('claim','join')
     if mode=='release':
         require(not ctx.team.cfg['paused'],'Возобновите синхронизацию проекта.')
-    with db.tx(True) as c:
+    # A bulk edit commits its explicit joins and the jobs in one transaction.
+    with (db.tx(True) if transaction is None else nullcontext(transaction)) as c:
         device=actor(c)
         targets=[]
         seen=set()
@@ -248,7 +252,8 @@ def change(ctx,body):
                 c.execute("UPDATE seats SET pending=?,info='' WHERE n=?",(msg['id'],t['n']))
                 db.log(c,t['n'],'info','Можно монтировать. Обновляю состав на Диске.' if mode=='takeover'
                        else 'Освобождаю часть на Диске.',db.get(c,t['n'])['latest'])
-    ctx.team.wake.set()
+    if transaction is None:
+        ctx.team.wake.set()
     return dict(pending=mode=='release',count=len(targets))
 
 
@@ -516,6 +521,9 @@ def check_op(msg,cfg,count):
         key(msg['ticket'])
         require(msg['stage'] in ('','running','queued') and msg['engine'] in ('','local',*providers.NAMES),
                 'Проверьте состояние сессии.')
+        if 'guide' in msg:
+            require(type(msg['guide']) is str and re.fullmatch('[a-f0-9]{64}',msg['guide']),
+                    'Не удалось определить версию оформления.')
         return
     if msg['kind'] in MOVES:
         items=msg['targets']
@@ -579,25 +587,29 @@ def progress(c):
         if not mine:
             continue
         n=s['n']
-        j=one(c,"""SELECT state,provider FROM jobs WHERE n=? AND state IN ('queued','running')
-                  AND kind IN ('edit','resolve') ORDER BY state DESC,id LIMIT 1""",(n,))
+        j=one(c,"""SELECT j.state,j.provider,g.stamp AS guide FROM jobs j
+                  LEFT JOIN guide_runs g ON g.job=j.id WHERE j.n=? AND j.state IN ('queued','running')
+                  AND j.kind IN ('edit','resolve') ORDER BY j.state DESC,j.id LIMIT 1""",(n,))
         stage,engine=(j['state'],j['provider']) if j else ('','')
+        guide=j['guide'] if stage=='running' else None
         previous=one(c,"SELECT * FROM activity WHERE n=? AND device=?",(n,device))
         if not previous and not stage:
             continue
-        if previous and (previous['ticket'],previous['stage'],previous['engine'])==(mine,stage,engine):
+        if previous and (previous['ticket'],previous['stage'],previous['engine'],previous['guide'])==(mine,stage,engine,guide):
             continue
         row=operation(c,'activity',n=n,root=s['root'],ticket=mine,stage=stage,engine=engine)
+        if guide:
+            row['guide']=guide
         put(c,row)
         mark_activity(c,row)
 
 
 def mark_activity(c,msg):
-    c.execute("""INSERT INTO activity(n,device,ticket,stage,engine,clock) VALUES(?,?,?,?,?,?)
+    c.execute("""INSERT INTO activity(n,device,ticket,stage,engine,clock,guide) VALUES(?,?,?,?,?,?,?)
                  ON CONFLICT(n,device) DO UPDATE SET ticket=excluded.ticket,
-                 stage=excluded.stage,engine=excluded.engine,clock=excluded.clock
+                 stage=excluded.stage,engine=excluded.engine,clock=excluded.clock,guide=excluded.guide
                  WHERE excluded.clock>activity.clock""",
-              (msg['n'],msg['device'],msg['ticket'],msg['stage'],msg['engine'],msg['clock']))
+              (msg['n'],msg['device'],msg['ticket'],msg['stage'],msg['engine'],msg['clock'],msg.get('guide')))
 
 
 def read_journal(sync,remote,listing,cached):
@@ -1055,7 +1067,7 @@ def describe_part(c,n,part,device):
         status=one(c,"SELECT * FROM activity WHERE n=? AND ticket=? AND device=? AND stage!=''",
                    (n,person['ticket'],person['device']))
         if status:
-            live.append(dict(name=person['name'],stage=status['stage'],provider=status['engine']))
+            live.append(dict(name=person['name'],stage=status['stage'],provider=status['engine'],guide=status['guide']))
     part['owner']['activity']=live
     if live and not own and not part['jobs']:
         stage='running' if any(r['stage']=='running' for r in live) else 'queued'

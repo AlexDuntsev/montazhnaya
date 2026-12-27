@@ -209,6 +209,45 @@ test('feedback tells delivery, a queued edit and an active session apart',t=>{
  assert.doesNotMatch(w.takeoverRow(w.part),/Перехватить|подтвер|Жду/);
 });
 
+test('style batch can start on free and occupied parts without asking another Mac',async t=>{
+ const {w,get,dom}=editor(); t.after(()=>dom.window.close());
+ w.version={label:'v01',id:1};w.lastV=p=>p.versions[0];
+ w.setTab=()=>{};w.closeModal=()=>{};w.warn=()=>{};
+ w.data.guide={rules:[{key:'a',text:'Заголовок',rev:'1',by:'А'}],pending:false,stamp:'one'};
+ w.data.cloud.paused=true;
+ w.data.parts.forEach(p=>{p.versions=[{id:1,v:1}]});
+ w.data.parts[1].owner={epoch:2,root:'R',roster:'roster',head:'head',held:true,mine:false,name:'Рома'};
+ w.data.parts[2].approved=1;
+ w.updateTeam();
+ const calls=[];
+ w.post=async(action,body)=>{calls.push({action,body});return true};
+ get('styleGuide').click();get('guideBatch').click();
+ const row=i=>get('checklist').querySelector('[data-id="'+i+'"]');
+ assert.equal(calls.length,0);
+ assert.match(get('batchText').value,/оформление/);
+ assert.equal(row(0).disabled,false);
+ assert.equal(row(1).disabled,false);
+ assert.equal(row(2).disabled,true);
+ assert.equal(row(1).checked,false);
+ assert.match(get('checklist').textContent,/Рома/);
+ assert.match(get('batchSend').textContent,/запустить/i);
+ row(1).click();
+ assert.match(get('batchSummary').textContent,/вместе/i);
+ w.data.parts[1].owner.epoch++;
+ w.updateTeam();
+ assert.equal(row(1).checked,false);
+ assert.equal(row(0).checked,true);
+ assert.match(get('batchText').value,/оформление/);
+ row(1).click();
+ await get('batchSend').onclick();
+ assert.equal(calls.length,1);assert.equal(calls[0].action,'batch');
+ const body=calls[0].body;
+ assert.equal(body.send,true);
+ assert.deepEqual(Array.from(body.targets,p=>p.enter),['claim','join']);
+ assert.equal(body.targets[1].epoch,3);
+ assert.equal(body.targets[1].roster,'roster');
+});
+
 test('guide pins only an explicit film frame and never dispatches feedback',async t=>{
  const {w,get,dom}=editor(); t.after(()=>dom.window.close());
  w.version={label:'v02',id:7};w.raw=()=>false;w.frame=()=>39;w.route=s=>s;

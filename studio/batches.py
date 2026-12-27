@@ -7,6 +7,7 @@ import re
 import uuid
 
 import av
+import branches
 import ownership
 from reviewdb import Conflict, require, enc, now
 
@@ -91,18 +92,31 @@ def apply(ctx,body):
             require(where and span and len(text)<=180,'Проверьте подпись, позицию и время.')
             text=f'Добавь подпись «{text}» {where} {span}. Не закрывай лица, слайды и субтитры. Остальное сохрани.'
     send=body.get('send') is True
+    entries={'claim':[],'join':[]}
+    for t in targets:
+        require(type(t) is dict,'Проверьте выбранные части.')
+        if 'enter' in t:
+            require(ctx.team and not change_cover and t['enter'] in ('claim','join'),
+                    'Для общей правки можно взять часть или подключиться вместе.')
+            entries[t['enter']].append(t)
     queued=0
     selected=set()
     with db.tx(True) as c:
         if c.execute('SELECT 1 FROM batches WHERE id=?',(batch,)).fetchone():
             return dict(count=len(targets),repeat=True)
+        if send:
+            for mode,rows in entries.items():
+                if rows:
+                    branches.change(ctx,dict(mode=mode,targets=rows),transaction=c)
         for t in targets:
             n,vid=t['n'],t['version']
             require(type(n) is int and type(vid) is int and n not in selected,'Проверьте выбор фрагментов.')
             selected.add(n)
             p=db.get(c,n)
             require(p['latest']==vid,'В одном из фрагментов уже новая версия. Обновите список.')
-            if ctx.team and (ctx.peer or not p['approved'] or not change_cover):
+            # Like an individual draft, an unsent batch stays private and
+            # doesn't reserve parts or start sessions on other Macs.
+            if ctx.team and (send or change_cover or 'enter' not in t) and (ctx.peer or not p['approved'] or not change_cover):
                 ownership.guard(c,n)
             if change_cover:
                 c.execute('UPDATE parts SET cover=? WHERE n=?',(token,n))

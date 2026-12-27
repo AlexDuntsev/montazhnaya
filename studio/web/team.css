@@ -80,6 +80,8 @@ header .teamtool svg,.bulkButton svg{width:17px;height:17px;stroke:currentColor;
 .batchTargets>.row>.plain{font-size:12px}
 #checklist{overflow:auto;min-height:130px;max-height:min(46vh,415px);border:1px solid #37383c;border-radius:11px;padding:3px 4px;scrollbar-width:thin}
 #checklist .batchPick{display:flex;align-items:center;padding:9px 6px;gap:10px;font-size:13px;cursor:pointer;border-radius:7px}
+#checklist .batchPick small{max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--lav);font-size:11.5px}
+.batchFoot .row{flex-wrap:wrap}
 .batchPick strong{font-weight:550;flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .batchPick span{font-variant-numeric:tabular-nums;color:var(--mid);font-size:12px}
 .batchPick svg{width:14px;height:14px;color:var(--lime)}

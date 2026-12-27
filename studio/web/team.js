@@ -55,8 +55,8 @@ function ownerTools(){
  b.title=o.info||(initializing()?'Загружаю проект с Диска':o.pending?'Сверяю выбор с Диском':o.mine?'Участники и передача части':o.held?'Подключиться к монтажу · '+o.name:'Сразу начать монтаж на этом Mac');
  b.onclick=()=>o.mine?ownershipPanel('release',true):startHere(p);
 }
-let updateAssignments=null;
-$('dialog').addEventListener('close',()=>{updateAssignments=null});
+let updateAssignments=null,updateBatch=null;
+$('dialog').addEventListener('close',()=>{updateAssignments=null;updateBatch=null});
 function ownershipPanel(mode='claim',single=false){
  if(!part||!data?.cloud||!pauseForTools())return;
  let initial=ordered(),notice='';
@@ -167,7 +167,9 @@ function ownershipPanel(mode='claim',single=false){
 $('chooseParts').onclick=()=>ownershipPanel();
 function takeoverRow(p){
  const o=p.owner;
- if(o?.taking)return '<p class="handoffHint">Часть у тебя. '+(data.cloud.paused||data.cloud.error||!data.cloud.authorized?'Состав обновится после подключения.':'Обновляю состав на Диске.')+'</p>';
+ const older=o?.mine&&o.activity?.filter(x=>x.previousGuide).map(x=>x.name);
+ const warning=older?.length?'<p class="handoffHint">Другой стиль в работе · '+esc(older.join(', '))+'</p>':'';
+ if(o?.taking)return '<p class="handoffHint">Часть у тебя. '+(data.cloud.paused||data.cloud.error||!data.cloud.authorized?'Состав обновится после подключения.':'Обновляю состав на Диске.')+'</p>'+warning;
  if(!o?.held||p.approved||(o.mine&&!(o.people?.length>1)))return '';
  const label=o.people?.length>1?o.people.join(', '):'Монтирует '+o.name;
  const enabled=!initializing()&&availableFor(p,'takeover');
@@ -177,7 +179,7 @@ function takeoverRow(p){
  return '<div class="handoff"><div class="handoffRow"><span title="'+esc(o.name)+'">'+esc(label)+'</span>'+
   '<button class="secondary" id="takeoverHere" '+(enabled?'':'disabled')+' aria-describedby="takeoverHint">'+
   (o.pending?'Сверяю…':'Перехватить')+'</button></div><p id="takeoverHint">'+esc(hint)+'</p>'+
-  (o.mine&&o.info?'<p role="status" class="warn">'+esc(o.info)+'</p>':'')+'</div>'
+  (o.mine&&o.info?'<p role="status" class="warn">'+esc(o.info)+'</p>':'')+warning+'</div>'
 }
 function bindTakeover(p){
  const button=$('takeoverHere');
@@ -207,7 +209,8 @@ function progressCard(p){
   const queued=active?tasks.filter(j=>j.state==='queued').length:0;
   return status(active?'editing':'queued',[label,engine,count||null].filter(Boolean).join(' · '))+
    (queued?'<p>Ещё в очереди · '+queued+'</p>':'')+
-   (job.previousGuide?'<p>Стиль изменился после запуска. Новые правила получит следующая сессия.</p>':'')
+   (job.previousGuide?(job.id===0?'<p>У соавтора в работе другая версия стиля выпуска.</p>':
+     '<p>Стиль изменился после запуска. Новые правила получит следующая сессия.</p>'):'')
  }
  if(p.error)return status('failed','Монтаж остановлен');
  if(sent.length)return status('editing','В работе у команды · '+sent.length);
@@ -331,6 +334,7 @@ function teamHeader(){
  el.title=d?(d.paused?'Обмен на паузе':d.error||d.pending||(d.last?'Синхронизировано · '+timeStr(d.last):'Диск подключён')):'Совместная работа · ⌘G';
  ownerTools();
  updateAssignments?.();
+ updateBatch?.();
  $('provider').hidden=!part;
  $('provider').querySelector('span').textContent=engineName(mine(part)?part:null);
  $('provider').title='На этом Mac · '+engineName(mine(part)?part:null);
@@ -518,8 +522,15 @@ function imagePreview(source){
 }
 window.massEdit=()=>{
  if(!data||!version||!pauseForTools())return;
- const initial=ordered().map(p=>({n:p.n,version:p.latest,approved:p.approved,ready:!!lastV(p)?.v,title:p.title,mine:mine(p),who:who(p)}));
- const selected=new Set([n]);
+ const readTargets=()=>ordered().map(p=>{
+  const mode=p.owner?.held?'join':'claim';
+  const enter=data.cloud&&!mine(p)&&!initializing()&&availableFor(p,mode)?mode:null;
+  const target=enter?{...assignmentTarget(p),enter}:{n:p.n,version:p.latest};
+  return {n:p.n,target,enter,approved:p.approved,ready:!!lastV(p)?.v&&!p.busy,
+          fork:!!p.fork,title:p.title,mine:mine(p),who:who(p)}
+ });
+ let initial=readTargets();
+ const selected=new Set(initial.filter(p=>p.n===n&&p.enter!=='join').map(p=>p.n));
  let kind='instruction',jpeg='',busy=false;
  const canManage=true;
  panel('Массовые правки','<div class="bulkEditor teamform"><div class="batchControls"><b>Что изменить</b>'+
@@ -537,25 +548,46 @@ window.massEdit=()=>{
   '<div class="row"><span id="batchSummary"></span><div class="grow"></div><button class="secondary" id="batchSave">В черновики</button><button class="primary" id="batchSend"></button></div></div>','wide');
  const edit=$('batchText');
  const cover=()=>kind==='cover'||kind==='resetCover';
- const can=p=>p.ready&&(p.mine&&!p.approved||cover()&&p.approved&&!isPeer());
+ const can=p=>p.ready&&(cover()?(p.approved?!isPeer():p.mine):!p.approved&&!p.fork&&(p.mine||p.enter));
  function render(){
   const targets=initial.filter(can);
-  let count=targets.filter(x=>selected.has(x.n)).length;
+  const chosen=targets.filter(x=>selected.has(x.n)),count=chosen.length;
+  const free=chosen.filter(x=>x.enter==='claim').length,shared=chosen.filter(x=>x.enter==='join').length;
+  const entry=[free?'Взять · '+free:'',shared?'Вместе · '+shared:''].filter(Boolean).join('   ');
   $('batchCount').textContent='Выбрано '+count+' из '+targets.length;
-  $('batchSummary').textContent=cover()?'Только карточки':data.cloud?'Можно менять свои части':'Утверждённые части защищены';
+  $('batchSummary').textContent=cover()?'Только карточки':entry||'Утверждённые части защищены';
   $('batchSave').hidden=cover();
   $('batchSave').disabled=$('batchSend').disabled=busy||!count||(!cover()&&!edit.value.trim())||(kind==='cover'&&!jpeg);
-  $('batchSend').textContent=busy?'Сохраняю…':(kind==='resetCover'?'Вернуть':cover()?'Применить':'Отправить')+(count?' · '+count:'');
+  $('batchSend').textContent=busy?'Сохраняю…':(kind==='resetCover'?'Вернуть':cover()?'Применить':
+    shared?'Подключиться и запустить':free?'Взять и запустить':'Запустить монтаж')+(count?' · '+count:'');
   $('onePart').disabled=!initial.some(p=>p.n===n&&can(p));
-  $('allParts').textContent=count===targets.length?'Снять все':'Все';
-  $('batchHint').textContent=(kind==='caption'?'Текст уйдёт монтажёру вместе с позицией и временем. ':'Задание относится ко всему фрагменту. ')+'Каждая часть получит отдельное задание на этом Mac. Остальные черновики останутся на месте.';
+  $('allParts').disabled=!targets.length;
+  $('allParts').textContent=count&&count===targets.length?'Снять все':'Все';
+  $('batchHint').textContent=(kind==='caption'?'Позиция и время уйдут вместе с текстом. ':'Задание относится ко всему фрагменту. ')+
+   'Для каждой части откроется своя сессия на этом Mac. '+
+   (entry?'При запуске ты возьмёшь свободные части и подключишься к занятым. Черновики остаются личными.':'Остальные черновики останутся на месте.');
   $('artBody').hidden=!cover();$('taskBody').hidden=cover();$('captionLayout').hidden=kind!=='caption';
   $('coverPreview').innerHTML=kind==='resetCover'?'<span>Как в монтаже</span>':jpeg?'<img alt="Новая обложка" src="'+esc(jpeg)+'">':'<span>Выбери обложку</span>'
  }
  function list(){
-  $('checklist').innerHTML=initial.map(p=>'<label class="batchPick" title="'+esc(data.cloud?p.who:p.title)+'"><input type="checkbox" data-id="'+p.n+'" '+(can(p)&&selected.has(p.n)?'checked':'')+' '+(can(p)?'':'disabled')+'><span>'+number(p.n)+'</span><strong>'+esc(p.title)+'</strong>'+(p.approved?icon('ok'):'')+'</label>').join('');
+  $('checklist').innerHTML=initial.map(p=>{
+   const state=!data.cloud||p.approved?'':p.fork&&!cover()?'Конфликт':cover()||!p.enter?p.who:
+      p.enter==='join'?'Вместе · '+p.who:'Взять';
+   return '<label class="batchPick" title="'+esc(p.title+(state?' · '+state:''))+'"><input type="checkbox" data-id="'+p.n+'" '+(can(p)&&selected.has(p.n)?'checked':'')+' '+(can(p)?'':'disabled')+'><span>'+number(p.n)+'</span><strong>'+esc(p.title)+'</strong>'+(p.approved?icon('ok'):state?'<small>'+esc(state)+'</small>':'')+'</label>'
+  }).join('');
   render()
  }
+ updateBatch=()=>{
+  if(!$('dialog').open||$('batchText')!==edit){updateBatch=null;return}
+  if(busy)return;
+  const next=readTargets();
+  if(JSON.stringify(next)===JSON.stringify(initial))return;
+  const kept=new Map(next.map(p=>[p.n,JSON.stringify(p)]));
+  let removed=false;
+  for(const p of initial)if(kept.get(p.n)!==JSON.stringify(p)&&selected.delete(p.n))removed=true;
+  initial=next;list();
+  if(removed)warn('batchError','Версия или состав изменились. Проверь снятые отметки перед запуском.')
+ };
  $('checklist').onchange=e=>{let i=+e.target.dataset.id;if(e.target.checked)selected.add(i);else selected.delete(i);render()};
  $('onePart').onclick=()=>{selected.clear();selected.add(n);list()};
  $('allParts').onclick=()=>{let any=initial.some(p=>can(p)&&!selected.has(p.n));selected.clear();if(any)initial.filter(can).forEach(p=>selected.add(p.n));list()};
@@ -564,7 +596,7 @@ window.massEdit=()=>{
   kind=b.dataset.kind;for(const x of $('batchTypes').children)x.classList.toggle('selected',x===b);
   edit.placeholder=kind==='caption'?'Точный текст надписи':'Опиши правку для выбранных частей';
   edit.maxLength=kind==='caption'?180:6000;
-  if(!initial.some(p=>can(p)&&selected.has(p.n))&&initial.some(p=>p.n===n&&can(p)))selected.add(n);
+  for(const p of initial)if(!can(p))selected.delete(p.n);
   list()
  };
  edit.oninput=render;
@@ -579,15 +611,16 @@ window.massEdit=()=>{
   finally{URL.revokeObjectURL(url)}
  };
  async function go(send){
-  if(busy)return;
-  let targets=initial.filter(x=>selected.has(x.n)&&can(x)).map(({n,version})=>({n,version}));
+  if(busy||pending||$('batchText')!==edit)return;
+  const targets=initial.filter(x=>selected.has(x.n)&&can(x)).map(p=>p.target);
   if(!targets.length)return;
   busy=true;render();warn('batchError','');
   let done=await post('batch',{targets,kind,send,batch:crypto.randomUUID?.()||Date.now()+'-'+Math.random().toString(36).slice(2),text:edit.value.trim(),
     span:$('span').value,placement:$('placement').value,jpeg:kind==='cover'?jpeg.split(',')[1]:null},(cover()?'Обложки обновлены':send?'Отправлено на правку':'Сохранено в черновики')+' · '+targets.length);
   busy=false;
+  if($('batchText')!==edit||!$('dialog').open)return;
   if(done){closeModal();setTab(false)}
-  else{warn('batchError',$('toast').textContent);render()}
+  else{warn('batchError',$('toast').textContent);updateBatch?.();render()}
  }
  $('batchSave').onclick=()=>go(false);$('batchSend').onclick=()=>go(true);
  list();edit.focus()

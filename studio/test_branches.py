@@ -506,6 +506,47 @@ def test_direct(host,folder,await_jobs,legacy):
     print('OK — immediate offline edits, serialized reconnect, two preserved cuts and merge', 'legacy' if legacy else 'current',flush=True)
 
 
+def test_batch_entry(host,folder):
+    """The same explicit batch can include personal, free and co-edited parts."""
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    team.Sync(host,team.configure(host.db,conn,'Автор'))
+    sync(host)
+    a,b=peers(host,conn)
+    sync(a,b)
+    grab(b,'claim',1)
+    grab(a,'claim',2)
+    sync(b,a,b)
+    note(a,0,'Мой личный черновик')
+    a.team.adjust({'pause':True})
+    def target(n,mode=None):
+        row=addr(a,n)
+        if mode:
+            owner=part(a,n)['owner']
+            row.update(enter=mode,**{k:owner[k] for k in ('epoch','root','head','roster')})
+        return row
+    targets=[target(0,'claim'),target(1,'join'),target(2)]
+    body=dict(action='batch',kind='instruction',text='Сверь стиль',targets=targets,batch=tag(),send=True)
+    with patch.object(a,'jobs',None):
+        # A stale roster, unexpected transfer, or changed final target rolls back the entire batch.
+        for bad in (dict(targets[1],epoch=99),dict(targets[1],enter='takeover'),target(1)):
+            blocked(lambda:a.act(dict(body,targets=[targets[0],bad])))
+        blocked(lambda:a.act(dict(body,targets=targets[:2]+[dict(targets[2],version=99999)])))
+        blocked(lambda:a.act(dict(body,kind='resetCover')))
+        draft=dict(body,send=False,batch=tag(),targets=targets[1:2])
+        assert a.act(draft)['queued']==0 and part(a,1)['drafts']==1
+        assert not part(a,0)['owner']['mine'] and not part(a,1)['owner']['mine']
+        assert not any(p['jobs'] for p in a.snapshot()['parts'])
+        assert a.act(body)['queued']==3
+        assert a.act(body)['repeat']
+        assert part(a,0)['drafts']==1 and len(part(a,0)['notes'])==2
+        assert all(p['owner']['mine'] and not p['owner']['pending'] and len(p['jobs'])==1
+                   for p in a.snapshot()['parts'])
+        assert set(part(a,1)['owner']['people'])=={'Первый','Второй'}
+    assert not part(b,1)['jobs']
+    print('OK — batch enters free and shared parts atomically, retaining teammates and personal drafts',flush=True)
+
+
 def test_guide(host,folder):
     """Editorial decisions are explicit. Personal feedback stays in its own session."""
     import styleguide as style
@@ -533,6 +574,12 @@ def test_guide(host,folder):
     assert guide(a)['stamp']==guide(b)['stamp']==guide(host)['stamp']
     variants=guide(a)['rules']
     assert len(variants)==2 and all(r['conflict'] for r in variants)
+    undecided=a.db.DATA/'jobs'/'49'/'Правка'
+    undecided.mkdir(parents=True)
+    prompt=style.prepare(a.db,dict(id=49,n=1,kind='edit'),undecided)
+    assert 'прежн' in prompt and 'кадры и знаки' not in prompt
+    empty=json.loads((undecided/'style.json').read_text())
+    assert not empty['rules'] and not empty['artwork']
     assert not any('Только личный черновик' in f.read_text() for f in (folder/'Сессии').glob('*.json'))
     fix=dict(action='guide',key=first['key'],parents=[r['rev'] for r in variants],
              text='Две камеры в один момент',keep=variants[0]['rev'])
@@ -560,6 +607,35 @@ def test_guide(host,folder):
     assert not guide(host)['rules'] and not guide(b)['rules']
     assert part(a,1)['drafts']==1 and not part(a,1)['jobs']
     assert (base/'style.json').is_file() and fix['text'] in (base/'style.json').read_text()
+    later=base.parent.parent/'51'/'Правка'
+    later.mkdir(parents=True)
+    hint=style.prepare(b.db,dict(id=51,n=2,kind='edit'),later)
+    assert 'style.json' in hint and 'прежн' in hint
+    assert json.loads((later/'style.json').read_text())['rules']==[]
+    assert fix['text'] in (base/'style.json').read_text()
+    # A running session can be on someone else's Mac. Sync only the stamp of
+    # its actual input. Compare against new rules without updating that input.
+    grab(a,'claim',2)
+    with patch.object(a,'jobs',None):
+        cut(a,2,6,9)
+        task=part(a,2)['jobs'][0]['id']
+        with a.db.tx(True) as c:
+            c.execute("UPDATE jobs SET state='running' WHERE id=?",(task,))
+        folder=a.db.DATA/'jobs'/str(task)/'Правка'
+        folder.mkdir(parents=True)
+        style.prepare(a.db,dict(id=task,n=2,kind='edit'),folder)
+        sync(a,b)
+        assert not part(b,2)['jobs'][0].get('previousGuide')
+        b.act(dict(action='guide',text='Общая плашка'))
+        assert part(b,2)['jobs'][0]['previousGuide']
+        sync(b,a)
+        assert part(a,2)['jobs'][0]['previousGuide']
+        assert json.loads((folder/'style.json').read_text())['rules']==[]
+        with a.db.tx(True) as c:
+            c.execute("UPDATE jobs SET state='queued' WHERE id=?",(task,))
+        a.act(dict(action='cancel',job=task,**addr(a,2)))
+        sync(a,b)
+        assert not part(b,2)['jobs']
     print('OK — shared style references, parallel revisions, private drafts, immutable session copies and removal',flush=True)
 
 
