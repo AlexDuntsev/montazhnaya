@@ -348,6 +348,10 @@ def act(body):
    import ownership
    if ownership.identity(c):branches.reset(c,n)
    log(c,n,'info','Возвращено на доработку. Прежняя версия сохранена.',vid);return {}
+  if a=='recheck':
+   import recheck
+   require(type(body.get('job'))is int,'Выбери сессию для проверки.')
+   return recheck.queue(sys.modules[__name__],c,body['job'],p)
   if a=='retryEdit':
    require(not p['approved']and not p['busy'],'Задача уже обрабатывается')
    require(not one(c,"SELECT id FROM jobs WHERE n=? AND state IN ('running','queued')",(n,)),'Задача уже принята')
@@ -405,6 +409,9 @@ def snapshot():
    p['jobs']=[j for j in pj if j['state']in('queued','running')]
    p['error']=pj[0] if pj and pj[0]['state']=='failed'and pj[0]['version']==p['latest']else None
    # Keeping the current video is a valid resolution even when its ID stays the same.
+   if p['error'] and p['error']['kind']=='edit' and not p['jobs'] and HAS_PITCH:
+    import recheck
+    p['error']['recheck']=recheck.available(sys.modules[__name__],c,p['error'],p)
    if p['error'] and p['error']['kind']=='resolve':
     w=branches.pinned(c,p['error']['id'])
     s=branches.stream(c,n)

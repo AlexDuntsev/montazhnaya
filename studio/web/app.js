@@ -4,7 +4,15 @@ const paths={film:'M3 4H21V20H3ZM7 4V20M17 4V20M3 9H7M3 15H7M17 9H21M17 15H21M7 
 const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24" fill="'+(['play','pause'].includes(k)?'currentColor':'none')+'" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="'+(['play','pause'].includes(k)?'1':'1.8')+'"><path d="'+paths[k]+'"/></svg>';
 document.querySelectorAll('[data-i]').forEach(x=>x.outerHTML=icon(x.dataset.i));
 const labels={approved:'Утверждено',working:'В работе',queued:'В очереди',draft:'Черновик',ready:'На проверке',notes:'Есть правки',error:'Требует внимания'};
-const stateLabel=p=>'<span class="state '+p.state+'">'+(p.state==='approved'?icon('ok'):p.state==='working'?icon('busy'):p.state==='queued'?icon('clock'):'<span class="dot"></span>')+labels[p.state]+(p.drafts?' · '+p.drafts:'')+'</span>';
+const stateLabel=p=>{
+ if(p.state==='error'){
+  const count=p.error?.recheck;
+  if(Number.isInteger(count)&&count>0)
+   return '<span class="state notes"><span class="dot"></span>Проверка прервана · '+count+'</span>';
+  return '<span class="state error"><span class="dot"></span>'+labels.error+'</span>';
+ }
+ return '<span class="state '+p.state+'">'+(p.state==='approved'?icon('ok'):p.state==='working'?icon('busy'):p.state==='queued'?icon('clock'):'<span class="dot"></span>')+labels[p.state]+(p.drafts?' · '+p.drafts:'')+'</span>';
+};
 const search=new URLSearchParams(location.search);
 const lastProject=localStorage.getItem('montage-project')||'';
 const projectKey=search.get('project')||'', scope=projectKey||'pitch';
@@ -36,6 +44,11 @@ function mayFollowLatest(previous, incoming){
    !pending&&!activity&&!importing&&!markHeld&&$('history').hidden&&!$('dialog').open&&
    document.activeElement!==$('note')&&anchor===null&&end===null&&!rangeOpen&&
    !$('note').value&&!refBusy()&&!draftRefs().length
+}
+function recheckButton(failed){
+ if(!latest()||!Number.isInteger(failed.recheck)||failed.recheck<=0)return '';
+ return '<button class="linkbtn" id="recheck">Проверить монтаж ещё раз · '+Number(failed.recheck)+'</button>'+
+        '<p>Только замечания из прерванной проверки. Остальные черновики останутся на месте.</p>'
 }
 async function refresh(force=false){
  if((refreshing&&!force)||standaloneLibrary)return;
@@ -348,7 +361,8 @@ function renderNotes(){
  }
  if(part.error){
   const failed=part.error,canRetry=failed.revision?false:failed.kind==='edit'?!open&&!sent&&!part.approved:!!part.approved;
-  box+='<p class="failed">'+esc(prose(failed.detail))+'</p>'+(canRetry?'<button class="linkbtn" id="retry">Повторить</button>':'')
+  box+='<p class="failed">'+esc(prose(failed.detail))+'</p>'+(canRetry?'<button class="linkbtn" id="retry">Повторить</button>':'');
+  box+=recheckButton(failed);
  }
  if(part.approved){
   box+=returnActions();
@@ -376,6 +390,7 @@ function renderNotes(){
  if($('rollback'))$('rollback').onclick=rollbackMenu;
  if($('restoreHere'))$('restoreHere').onclick=()=>restoreVersion(version.id);
  if($('cancelJob'))$('cancelJob').onclick=()=>post('cancel',{job:j.id},j.revision?'Задача отменена':'Правки возвращены');
+ if($('recheck'))$('recheck').onclick=()=>post('recheck',{job:part.error.id},'Проверка поставлена в очередь');
  if($('retry'))$('retry').onclick=()=>post(part.error.kind==='edit'?'retryEdit':'retry',{},'Задача в очереди')
 }
 $('notes').onclick=e=>{

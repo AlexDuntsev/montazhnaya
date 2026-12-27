@@ -117,7 +117,16 @@ def revise(db,worker,renderer,j,v,notes,work):
     import intent
     paired=intent.paired(db,j,notes)
     auto=None if paired else simple(v,notes)
-    if auto:
+    again=j.get('kind')=='edit' and j.get('attempt',1)>1
+    if again:
+        import recheck
+        require(paired,'Проверь настройки совместного разбора перед повтором.')
+        worker.notice(j,'Проверяю сохранённый монтаж и его исходник.')
+        folder=work/'Правка'
+        brief,plan=recheck.candidate(db,j,v,notes,work)
+        j=dict(j,_brief=brief)
+        summary=recheck.ordinary(work,work/'result.txt').read_text('utf-8',errors='replace')[:620]
+    elif auto:
         plan,summary=auto
     else:
         folder=work/'Правка'
@@ -147,16 +156,21 @@ def revise(db,worker,renderer,j,v,notes,work):
     direct=work/'Правка/result.mp4'
     out=work/'film.mp4'
     require(direct.exists() or plan!=dict(shots=[dict(a=0,b=v['frames'])],captions=[]),'Монтаж не изменился.')
-    worker.notice(j,'Собираю монтаж на этом Mac.')
-    if direct.exists():
-        require(direct.is_file() and not direct.is_symlink() and (direct.parent/'build.txt').is_file(),
-                'Нет описания эффектов.')
-        db.clone(direct,out,allow=True)
-    else:
-        renderer.makevideo(plan,film,work,out,raw,v['raw_start'] or 0)
+    if not again:
+        worker.notice(j,'Собираю монтаж на этом Mac.')
+        if direct.exists():
+            require(direct.is_file() and not direct.is_symlink() and (direct.parent/'build.txt').is_file(),
+                    'Нет описания эффектов.')
+            db.clone(direct,out,allow=True)
+        else:
+            renderer.makevideo(plan,film,work,out,raw,v['raw_start'] or 0)
     require(db.probe(out)==(frames,1920,1080) and db.sha(out)!=v['sha'],'Проверьте продолжительность обработки.')
     import continuity
     if not auto:
+        if paired and raw:
+            j=dict(j,_reviewSource=dict(path=raw,start=v['raw_start'] or 0,frames=v['raw_frames'],
+                       clock=v['source'],spans=json.loads(v['spans']or'[]'),
+                       description=folder/'build.txt',sha256=db.sha(folder/'review.mp4')))
         plan,summary=continuity.review(db,worker,j,work,continuity.straight(v['frames']),plan,film,out,notes,
             summary,folder,lambda p:validate(p,v),
             lambda p,w,f:renderer.makevideo(p,film,w,f,raw,v['raw_start'] or 0),direct.is_file())

@@ -93,7 +93,7 @@ class Context:
    if action=='dispatch':return batches.dispatch_received(self,body)
    if self.peer:
     require(self.team,'Не удалось подключить общую папку.')
-    require(action in ('save','amend','discard','submit','suggest','cancel','provider','retryEdit') and
+    require(action in ('save','amend','discard','submit','suggest','cancel','provider','retryEdit','recheck') and
             not body.get('approve'),'Выпуск утверждает автор на основном Mac.')
    if action=='suggest':
     require(self.team,'Подключите проект к Диску.')

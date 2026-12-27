@@ -525,3 +525,24 @@ test('unplugged media warns once, retains the draft and reconnects even on a 304
  assert.equal(w.data,old);
  assert.equal(w.stamp,'test');
 });
+
+test('recheck is explicit, scoped to the current cut and shows the original count', t=>{
+ const {w,get,dom}=editor(); t.after(()=>dom.window.close());
+ const js=fs.readFileSync('studio/web/app.js','utf8');
+ w.eval(js.slice(js.indexOf('function recheckButton'),js.indexOf('async function refresh('))+
+   '\nwindow.retryMarkup=recheckButton;');
+ w.eval(js.slice(js.indexOf('const labels='),js.indexOf('const search='))+'\nwindow.renderState=stateLabel;');
+ const el=get('dialogbody');
+ el.innerHTML=w.renderState({state:'error',error:{recheck:1},drafts:3});
+ assert.equal(el.textContent,'Проверка прервана · 1');
+ el.innerHTML=w.renderState({state:'error',drafts:3});
+ assert.equal(el.textContent,'Требует внимания');
+ el.innerHTML=w.renderState({state:'notes',drafts:2});
+ assert.equal(el.textContent,'Есть правки · 2');
+ for(const recheck of [0,null,'1',-1])assert.equal(w.retryMarkup({recheck}),'');
+ el.innerHTML=w.retryMarkup({recheck:1});
+ assert.match(get('recheck').textContent,/ещё раз · 1$/);
+ assert.match(el.textContent,/черновики останутся/);
+ w.latest=()=>false;
+ assert.equal(w.retryMarkup({recheck:1}),'');
+});

@@ -341,7 +341,9 @@ def per_comment(payload,report):
         f=t['frame']
         require(r['start']<=f<r['end'],'Кадр проверки замечания вне готового участка.')
         if t['verdict']=='uncertain':
-            raise Conflict('Неясен результат на '+tc(f)+'. '+t['reason'][:190])
+            reason=t['reason'].strip()
+            if len(reason)>300:reason='…'+reason[-299:].lstrip()
+            raise Conflict('Неясен результат на '+tc(f)+'. '+reason)
         if abs(x['reviewFrame']-f)>PAD and x['target']['mapping'] not in ('whole','gap','repeat','search'):
             require(text_field(t.get('relocation')),'Нет объяснения изменившегося таймкода правки.')
         speech=r.get('speech',[])

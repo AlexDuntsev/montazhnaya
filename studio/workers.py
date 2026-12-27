@@ -314,8 +314,9 @@ class Dispatcher:
       log(c,j['n'],'info','Состав или ветки изменились. Правки сохранены.',p['latest'])
       return slots.SKIPPED
     if j['kind'] in ('edit','restore') and j['version']!=p['latest']:
-     if one(c,'SELECT 1 FROM revision_jobs WHERE job=?',(j['id'],)):
+     if j['attempt'] or one(c,'SELECT 1 FROM revision_jobs WHERE job=?',(j['id'],)):
       c.execute("UPDATE jobs SET state='cancelled' WHERE id=?",(j['id'],))
+      c.execute("UPDATE notes SET job=NULL,state='draft' WHERE job=? AND state='sent'",(j['id'],))
       log(c,j['n'],'info','Монтаж изменился. Открой новую версию и повтори действие.',p['latest'])
       return slots.SKIPPED
      j['version']=p['latest'];c.execute('UPDATE jobs SET version=? WHERE id=?',(j['version'],j['id']))
