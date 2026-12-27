@@ -185,22 +185,33 @@ def test_branches(host,folder,await_jobs):
     print('OK — overlapping effects, isolated mocked provider request, real two-source render, source map and local review',flush=True)
 
     # A running task finishes after the other Mac takes over. Its cut must be a sibling.
+    with b.db.tx() as c:
+        local=b.db.version(c,2,b.db.get(c,2)['latest'])
+    for lane in ('film','raw'):
+        b.team.media(local,lane)
     running=threading.Event()
     release=threading.Event()
     original=a.project.makevideo
     def delayed(*args,**kwargs):
         running.set()
-        assert release.wait(25)
+        assert release.wait(60)
         return original(*args,**kwargs)
     with patch.object(a.project,'makevideo',delayed):
         try:
             cut(a,2,2,9)
             assert running.wait(8)
-            grab(b,'takeover',2)
+            b.team.adjust({'pause':True})
+            assert not grab(b,'takeover',2)['pending']
+            assert part(b,2)['owner']['mine'] and not part(b,2)['owner']['pending']
+            assert part(b,2)['owner']['taking']
+            blocked(lambda:grab(b,'takeover',2))
+            cut(b,2,13,16,await_jobs)
+            assert tip(b,2)['frames']==33
+            b.team.adjust({'pause':False})
             sync(b,a)
             assert part(b,2)['owner']['mine'] and not part(a,2)['owner']['mine']
-            assert tip(b,2)['frames']==36
-            cut(b,2,13,16,await_jobs)
+            assert not part(b,2)['owner']['taking']
+            assert tip(b,2)['frames']==33 and not part(b,2).get('fork')
             sync(b)
         finally:
             release.set()
@@ -303,7 +314,10 @@ def test_races(host,folder,await_jobs):
     grab(host,'takeover',0)
     grab(a,'release',0)
     sync(a,host)
-    assert not part(host,0)['owner']['mine'] and part(host,0)['owner']['info']
+    # The immediate membership survives a stale transfer. It cannot remove a
+    # collaborator whose changes were not visible at the time of selection.
+    assert part(host,0)['owner']['mine'] and part(host,0)['owner']['info']
+    assert set(part(host,0)['owner']['people'])=={'Автор','Второй'}
     sync(b,a)
     assert part(b,0)['owner']['mine'] and not part(a,0)['owner']['mine']
     print('OK — simultaneous writes, no missing collaborator, stale takeover rejected, no stale approval',flush=True)
@@ -434,6 +448,7 @@ def test_direct(host,folder,await_jobs,legacy):
     a.act(dict(action='suggest',**addr(a,1)))
     sync(a,b,b)
     assert len(part(b,1)['notes'])==1 and part(b,1)['notes'][0]['state']=='received'
+    assert part(a,1)['notes'][0]['ownDelivery'] and not part(b,1)['notes'][0].get('ownDelivery')
     assert not part(b,1)['jobs'] and not part(a,1)['jobs']
     a.act(dict(action='assignment',mode='claim',targets=[dict(epoch=0,**addr(a,1))]))
     z=part(a,1)['notes'][0]
@@ -532,7 +547,16 @@ def test_publisher_changes(host,folder,await_jobs):
     assert tip(b,0)['frames']==30
     before=part(a,2)
     a.act(dict(action='assignment',mode='takeover',targets=[dict(epoch=before['owner']['epoch'],**addr(a,2))]))
-    sync(a,b,a)
+    assert part(a,2)['owner']['mine'] and not part(a,2)['owner']['pending']
+    with patch.object(a,'jobs',None):
+        cut(a,2,2,4)
+        task=part(a,2)['jobs'][0]['id']
+        sync(a,b,a)
+        with a.db.tx() as c:
+            job=a.db.one(c,'SELECT * FROM jobs WHERE id=?',(task,))
+            assert job['state']=='queued' and branches.may_start(c,job)
+            assert branches.pinned(c,task)['parent']==branches.stream(c,2)['current']
+        a.act(dict(action='cancel',job=task,**addr(a,2)))
     assert part(a,2)['owner']['mine'] and not part(a,2)['jobs']
     assert part(b,2)['owner']['people']==['Первый']
     assert tip(a,2)['frames']==36

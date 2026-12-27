@@ -4,10 +4,11 @@ const personalCount=p=>p.notes.filter(z=>z.state==='draft'&&!z.author).length;
 const isPeer=()=>data?.cloud?.role==='peer';
 const engineKey=p=>p?.provider||data?.provider||'codex';
 const engineName=(p,current=false)=>engines[current?(p?.jobs.find(j=>j.kind==='edit')?.provider||engineKey(p)):engineKey(p)]||'Сессия';
-const noteLabel=(z,done)=>({draft:z.author?'От соавтора':'Сохранено',sending:'На этом Mac',delivered:'На Диске',received:'Передано команде',sent:'В работе',done:done?'Учтено · '+esc(done):'Учтено'})[z.state]||'';
+const noteLabel=(z,done)=>({draft:z.author?'От соавтора':'Черновик',sending:'На этом Mac',delivered:'Ждёт запуска',received:'Ждёт запуска',
+ sent:part.jobs.some(j=>j.id===z.job&&j.state==='queued')?'В очереди':'В работе',done:done?'Учтено · '+esc(done):'Учтено'})[z.state]||'';
 const mine=p=>!data?.cloud||!!p?.owner?.mine&&!p.owner.pending;
 const who=p=>p?.owner?.people?.length>1?p.owner.name:p?.owner?.mine?'Моя часть':p?.owner?.name||'Свободно';
-const blockedForReview=p=>!!p?.owner&&!!(p.fork||p.owner.pending||p.owner.waiting||p.owner.loading||p.owner.people?.length>1||p.owner.held&&!p.owner.mine);
+const blockedForReview=p=>!!p?.owner&&!!(p.fork||p.owner.pending||p.owner.taking||p.owner.waiting||p.owner.loading||p.owner.people?.length>1||p.owner.held&&!p.owner.mine);
 function labelOwner(p){
  if(!p?.owner||p.approved)return '';
  const o=p.owner;
@@ -23,7 +24,7 @@ const actions={
 };
 const availableFor=(p,mode)=>{
  const o=p?.owner;
- if(!o||!p.latest||o.pending||p.busy||p.approved)return false;
+ if(!o||!p.latest||o.pending||o.taking||p.busy||p.approved)return false;
  if(mode==='release')return o.mine&&!o.waiting&&!p.jobs.some(j=>j.id);
  if(mode==='join')return o.held&&!o.mine;
  if(mode==='takeover')return o.held&&(!o.mine||o.people?.length>1);
@@ -49,7 +50,7 @@ function ownerTools(){
  b.classList.toggle('mine',o.mine);
  b.classList.toggle('locked',o.held&&!o.mine);
  const p=part;
- b.textContent=o.pending?'Синхронизация…':o.mine?(o.waiting?'Версия на Mac':o.people?.length>1?'Вместе · '+o.people.length:'Моя часть'):o.held?'Работать вместе':'Взять в работу';
+ b.textContent=o.pending?'Освобождаю…':o.taking?'Моя часть':o.mine?(o.waiting?'Версия на Mac':o.people?.length>1?'Вместе · '+o.people.length:'Моя часть'):o.held?'Работать вместе':'Взять в работу';
  b.disabled=o.pending||initializing()||(!o.mine&&!availableFor(part,o.held?'join':'claim'));
  b.title=o.info||(initializing()?'Загружаю проект с Диска':o.pending?'Сверяю выбор с Диском':o.mine?'Участники и передача части':o.held?'Подключиться к монтажу · '+o.name:'Сразу начать монтаж на этом Mac');
  b.onclick=()=>o.mine?ownershipPanel('release',true):startHere(p);
@@ -94,7 +95,7 @@ function ownershipPanel(mode='claim',single=false){
   }
   $('assignHint').textContent=item[1];
   const offline=data.cloud.paused||data.cloud.error||!data.cloud.authorized;
-  const entering=mode==='claim'||mode==='join';
+  const entering=mode!=='release';
   const warning=initializing()?'Загружаю проект с Диска…':!entering&&offline?'Для передачи части подключи Диск.':'';
   const names=[...new Set(initial.filter(p=>chosen.has(p.n)).map(p=>p.owner.name))].join(', ');
   $('coord').textContent=warning||notice||(offline?'Работай с загруженными файлами. Изменения уйдут после подключения.':mode==='takeover'?(names?'Монтаж · '+names:'Отметь части, которые хочешь забрать.'):legacy?'Новые версии видны участникам с обновлённым приложением.':'Диск синхронизирует изменения в фоне.');
@@ -155,7 +156,7 @@ function ownershipPanel(mode='claim',single=false){
   if(pending||!chosen.size)return;
   const targets=initial.filter(p=>chosen.has(p.n)).map(assignmentTarget);
   confirm.disabled=true;
-  const ok=await post('assignment',{mode,targets},(['claim','join'].includes(mode)?'В работе на этом Mac · ':'Синхронизирую выбор с Диском · ')+targets.length);
+  const ok=await post('assignment',{mode,targets},(mode!=='release'?'Можно монтировать · ':'Освобождаю части · ')+targets.length);
   if($('takeParts')!==confirm)return;
   if(ok){closeModal();filter='all';showLists()}
   else{warn('assignError',$('toast').textContent);render()}
@@ -164,13 +165,13 @@ function ownershipPanel(mode='claim',single=false){
  if(single)list.querySelector('[data-number="'+n+'"]')?.scrollIntoView({block:'center'})
 }
 $('chooseParts').onclick=()=>ownershipPanel();
-const canTransfer=()=>!initializing()&&!data.cloud.paused&&data.cloud.authorized&&!data.cloud.error;
 function takeoverRow(p){
  const o=p.owner;
+ if(o?.taking)return '<p class="handoffHint">Часть у тебя. '+(data.cloud.paused||data.cloud.error||!data.cloud.authorized?'Состав обновится после подключения.':'Обновляю состав на Диске.')+'</p>';
  if(!o?.held||p.approved||(o.mine&&!(o.people?.length>1)))return '';
  const label=o.people?.length>1?o.people.join(', '):'Монтирует '+o.name;
- const enabled=canTransfer()&&availableFor(p,'takeover');
- const hint=o.pending?'Сверяю состав с Диском.':!canTransfer()?'Для перехвата подключи Диск. Можно работать вместе.':
+ const enabled=!initializing()&&availableFor(p,'takeover');
+ const hint=o.pending?'Сверяю состав с Диском.':data.cloud.paused||data.cloud.error||!data.cloud.authorized?'Можно начать сразу. Состав обновится после подключения.':
   o.legacy?'Соавтор со старой версией сможет продолжить свой монтаж.':
   'У соавторов сохранятся черновики и начатые версии.';
  return '<div class="handoff"><div class="handoffRow"><span title="'+esc(o.name)+'">'+esc(label)+'</span>'+
@@ -183,13 +184,51 @@ function bindTakeover(p){
  if(!button)return;
  const target=assignmentTarget(p);
  button.onclick=async()=>{
-  if(pending||button.disabled||n!==target.n||!canTransfer()||!availableFor(part,'takeover'))return;
+  if(pending||button.disabled||n!==target.n||initializing()||!availableFor(part,'takeover'))return;
   if(JSON.stringify(target)!==JSON.stringify(assignmentTarget(part)))return;
   if(!pauseForTools())return;
   button.disabled=true;button.textContent='Перехватываю…';
-  const ok=await post('assignment',{mode:'takeover',targets:[target]},'Сверяю состав с Диском…');
+  const ok=await post('assignment',{mode:'takeover',targets:[target]},'Часть у тебя. Можно монтировать.');
   if(!ok&&button===$('takeoverHere')){button.textContent='Перехватить';button.disabled=false}
  }
+}
+function progressCard(p){
+ if(p.approved)return '';
+ const tasks=p.jobs.filter(j=>['edit','resolve'].includes(j.kind));
+ const active=tasks.find(j=>j.state==='running'),job=active||tasks.find(j=>j.state==='queued');
+ const waiting=teamNotes(p).length;
+ const drafts=personalCount(p);
+ const sent=p.notes.filter(z=>z.state==='sent');
+ const status=(style,text)=>'<div role="status" class="editState '+style+'"><i aria-hidden="true"></i>'+esc(text)+'</div>';
+ if(job){
+  const label=active?'В работе':'В очереди';
+  const engine=job.id===0?'У соавтора':engines[job.provider]||engineName(p);
+  const count=sent.filter(z=>z.job===job.id).length;
+  const queued=active?tasks.filter(j=>j.state==='queued').length:0;
+  return status(active?'editing':'queued',[label,engine,count||null].filter(Boolean).join(' · '))+
+   (queued?'<p>Ещё в очереди · '+queued+'</p>':'')
+ }
+ if(p.error)return status('failed','Монтаж остановлен');
+ if(sent.length)return status('editing','В работе у команды · '+sent.length);
+ if(waiting||drafts)return status('waiting','Монтаж не запущен');
+ if(p.latest&&p.notes.some(z=>z.state==='done'&&z.resolved===p.latest)){
+  const label=p.versions.find(v=>v.id===p.latest)?.label;
+  return status('finished','Готово к просмотру'+(label?' · '+label:''))
+ }
+ return ''
+}
+function ownSelection(p){
+ const notes=teamNotes(p);
+ if(!latest()||p.approved||p.busy||p.error||p.fork||p.jobs.length||personalCount(p)||!notes.length||notes.length>500||
+    notes.some(z=>!z.ownDelivery||z.version!==p.latest))return null;
+ const rows=notes.map(z=>({id:z.id,latest:p.latest,version:z.version,nonce:z.nonce,text:z.text}));
+ return new Blob([JSON.stringify(rows)]).size<510000?rows:null
+}
+async function dispatchHere(target,selection){
+ if(pending||!selection||n!==target.n||!mine(part)||part.latest!==target.latest||!latest())return;
+ if($('note').value.trim()){toast('Сохрани набранный комментарий');return}
+ if(!pauseForTools())return;
+ if(await post('dispatch',{selection},'Отправлено в монтаж · '+selection.length)&&n===target.n)setTab(true)
 }
 function observerActions(p){
  const o=p.owner;
@@ -197,22 +236,26 @@ function observerActions(p){
  const team=teamNotes(p).length;
  const sending=p.notes.some(x=>x.state==='sending'),sent=p.notes.some(x=>x.state==='delivered');
  const enter=o?.held?'Работать вместе':'Взять в работу';
- const title=o?.held?enter:count?'Начать монтаж · '+count:team?'Выбрать правки · '+team:enter;
- let status=count?(o?.held?'Личные правки · '+count:'Монтаж на этом Mac. Перед запуском можно проверить выбор.'):
-  sending?'Замечания сохранены на Mac.':sent?'Замечания на Диске · '+team:
-  team?'Правки команды · '+team:o?.held?'':'Начинай на этом Mac. Диск синхронизирует изменения в фоне.';
+ const own=!o?.held&&ownSelection(p);
+ const title=o?.held?enter:count?'Начать монтаж · '+count:own?'Взять и запустить · '+own.length:team?'Выбрать правки · '+team:enter;
+ let status=count?(o?.held?'Личные правки · '+count:'Проверь комментарии перед отправкой.'):
+  sending?'Замечания сохранены на Mac.':own?'Твои правки на Диске · '+own.length:sent?'Замечания на Диске · '+team:
+  team?'Правки команды · '+team:o?.held?'':'Начинай сразу на этом Mac.';
  if(count&&!latest())status='Для отправки открой текущую версию. Таймкоды сохранятся.';
  if(o?.pending)status='Сверяю состав с Диском.';
  if(o?.info&&!o.mine)status=o.info;
  const can=availableFor(p,o?.held?'join':'claim')&&!initializing()&&(o?.held||!count||latest());
- return takeoverRow(p)+(status?'<p>'+esc(status)+'</p>':'')+'<button class="send" id="startHere" '+(can?'':'disabled')+'>'+title+'</button>'+
+ return takeoverRow(p)+progressCard(p)+(status?'<p>'+esc(status)+'</p>':'')+'<button class="send" id="startHere" '+(can?'':'disabled')+'>'+title+'</button>'+
+   (own?'<button class="linkbtn" id="chooseHere" '+(can?'':'disabled')+'>Выбрать отдельные правки</button>':'')+
    (count?'<button class="linkbtn" id="suggest" '+(latest()?'':'disabled')+'>Только передать команде · '+count+'</button>':'')
 }
-async function enterEditor(){
+async function enterEditor(choose=false){
  const target=part,vid=version.id;
  if(target.owner.held)return startHere(target);
  if($('note').value.trim()){toast('Сохрани набранный комментарий');return}
+ const selection=choose?null:ownSelection(target);
  if(!await startHere(target)||part.n!==target.n||version.id!==vid||!mine(part))return;
+ if(selection)return dispatchHere(target,selection);
  if(personalCount(part)&&latest())send(false);
  else if(teamNotes(part).length)teamInbox(part.n)
 }

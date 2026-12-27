@@ -175,6 +175,15 @@ header .teamtool svg,.bulkButton svg{width:17px;height:17px;stroke:currentColor;
 #outbox #takeoverHere:hover:not(:disabled){background:#40354e;border-color:#b099dc}
 #outbox #takeoverHere:focus-visible{outline:2px solid #d5bcfa;outline-offset:2px}
 #outbox #takeoverHint{line-height:1.35;color:#a8a9b5}
+#outbox .editState{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;line-height:1.4}
+#outbox .editState i{width:7px;height:7px;flex-shrink:0;border-radius:50%;background:currentColor}
+#outbox .editState.waiting{color:#f6cb83}
+#outbox .editState.queued{color:#c7b9ff}
+#outbox .editState.editing{color:#91d0ff}
+#outbox .editState.finished{color:var(--lime)}
+#outbox .handoffHint{color:#c2c4cd}
+.conversation .note .meta{flex-wrap:wrap;row-gap:2px;overflow-wrap:anywhere}
+.conversation .note .meta .received,.conversation .note .meta .delivered{color:#eac48d}
 @media(min-width:821px){
  #comments .items{min-height:84px}
  #outbox{min-height:0;overflow:auto;overscroll-behavior:contain}

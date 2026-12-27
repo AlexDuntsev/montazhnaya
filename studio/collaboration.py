@@ -425,7 +425,19 @@ def peer_status(db,data):
     with db.tx() as c:
         own={p['n'] for p in doc['parts'] if ownership.local(c,p['n'])}
         slides={r[0] for r in c.execute('SELECT vid,metadata FROM objects') if json.loads(r[1]).get('slides')}
+        # A display name is not an identity. Offer one-click resubmission only
+        # for unchanged notes in our own local outbox, including echoed notes.
+        local_notes={r[0] for r in c.execute("""SELECT x.id FROM exchange e,json_each(e.content,'$.notes') r
+            JOIN notes x ON x.nonce=json_extract(r.value,'$.nonce') AND x.n=json_extract(e.content,'$.n')
+            JOIN versions v ON v.id=x.version AND v.sha=json_extract(r.value,'$.sha')
+            WHERE x.job IS NULL AND x.state IN ('sending','delivered','received')
+              AND x.author=json_extract(e.content,'$.author') AND x.text=json_extract(r.value,'$.text')
+              AND x.lane=json_extract(r.value,'$.lane') AND x.at=json_extract(r.value,'$.at')
+              AND x.until IS json_extract(r.value,'$.until') AND x.whole=json_extract(r.value,'$.whole')""")}
     for part in data['parts']:
+        for z in part['notes']:
+            if z['id'] in local_notes:
+                z['ownDelivery']=True
         for v in part['versions']:
             v['slides']=v['id'] in slides or (db.MEDIA/f"{part['n']:02}"/f"v{v['v']:03}"/'slide.json').is_file()
         packet=doc['parts'][part['n']]

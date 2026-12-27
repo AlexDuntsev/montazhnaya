@@ -442,7 +442,8 @@ def test_mixed_history(host,folder):
     assert joined['mine'] and set(joined['people'])=={'Редактор','Соавтор'}
     peer.team.sync()
     assert not any(k.startswith('work-') for k in remote.listing('Сессии'))
-    assert assign(1,'takeover',joined['epoch'])['pending']
+    assert not assign(1,'takeover',joined['epoch'])['pending']
+    assert peer.snapshot()['parts'][1]['owner']['taking']
     peer.team.sync()
     assert peer.snapshot()['parts'][1]['owner']['people']==['Соавтор']
     publish(fourth,3)

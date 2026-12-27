@@ -16,7 +16,7 @@ function editor(legacy=false){
   panel(title,body){get('dialogbody').innerHTML=body;get('dialog').open=true}});
  w.latest=()=>true;
  w.tc=x=>String(x);
- w.eval(fs.readFileSync('studio/web/team.js','utf8')+'\nObject.assign(window,{updateTeam:teamHeader,observerActions,teamInbox,takeoverRow,bindTakeover,enterEditor});');
+ w.eval(fs.readFileSync('studio/web/team.js','utf8')+'\nObject.assign(window,{updateTeam:teamHeader,observerActions,teamInbox,takeoverRow,bindTakeover,enterEditor,progressCard:typeof progressCard==="function"?progressCard:null});');
  w.updateTeam();
  return {w,get,dom};
 }
@@ -160,7 +160,7 @@ test('takeover sits inside feedback for an occupied part and only changes its as
  get('outbox').innerHTML=w.takeoverRow(w.part);
  assert.equal(get('takeoverHere'),null);
  w.part.approved=null; w.data.cloud.paused=true;render();
- assert.equal(get('takeoverHere').disabled,true);
+ assert.equal(get('takeoverHere').disabled,false);
  assert.equal(get('startHere').disabled,false);
  w.data.cloud.paused=false;render();
  const old=get('takeoverHere');
@@ -190,4 +190,47 @@ test('one click on a free part opens only its incoming notes after a fresh assig
  assert.equal(get('dialogbody').querySelectorAll('.incomingLine').length,1);
  assert.match(get('dialogbody').textContent,/Интро/);
  assert.equal(get('sendSelected').disabled,true);
+});
+
+test('feedback tells delivery, a queued edit and an active session apart',t=>{
+ const {w,get,dom}=editor(); t.after(()=>dom.window.close());
+ w.part.notes=[{state:'received',id:10,author:'Саша',text:'Звук',version:1}];
+ const status=()=>{get('outbox').innerHTML=w.progressCard(w.part);return get('outbox').textContent};
+ assert.match(status(),/Монтаж не запущен/);
+ w.part.notes[0].state='sent';w.part.notes[0].job=7;
+ w.part.jobs=[{id:7,kind:'edit',state:'queued',provider:'codex'}];
+ assert.match(status(),/В очереди/);
+ assert.doesNotMatch(status(),/В работе/);
+ w.part.jobs[0].state='running';
+ assert.match(status(),/В работе.*Codex/);
+ assert.equal(get('outbox').querySelector('.live'),null,'The 7px header dot cannot contain a status label');
+ assert.doesNotMatch(status(),/не запущен/);
+ w.part.owner={held:true,mine:true,taking:true,people:['Я','Саша']};
+ assert.doesNotMatch(w.takeoverRow(w.part),/Перехватить|подтвер|Жду/);
+});
+
+test('one click runs only this Mac’s delivered notes on the displayed version',async t=>{
+ const {w,get,dom}=editor(true); t.after(()=>dom.window.close());
+ w.version={id:1};w.setTab=()=>{};w.toast=()=>{};
+ w.part.notes=[{id:11,state:'received',author:'Имя',ownDelivery:true,nonce:'own-note-999',text:'Тише',version:1}];
+ get('outbox').innerHTML=w.observerActions(w.part);
+ assert.match(get('startHere').textContent,/Взять и запустить.*1/);
+ const calls=[];
+ w.post=async(action,body)=>{
+  calls.push([action,body]);
+  if(action==='assignment'){
+   w.data.parts[0]=w.part={...w.part,owner:{mine:true,held:true,epoch:1}};
+   w.part.notes.push({id:12,state:'received',author:'Имя',text:'Соавтор',version:1});
+  }
+  return true
+ };
+ await w.enterEditor();
+ assert.deepEqual(calls.map(c=>c[0]),['assignment','dispatch']);
+ assert.deepEqual(Array.from(calls[1][1].selection,x=>x.id),[11]);
+ w.part.owner={held:false,mine:false,epoch:2};
+ get('outbox').innerHTML=w.observerActions(w.part);
+ assert.doesNotMatch(get('startHere').textContent,/запустить/i);
+ w.part.notes.pop();w.part.notes[0].version=2;
+ get('outbox').innerHTML=w.observerActions(w.part);
+ assert.doesNotMatch(get('startHere').textContent,/запустить/i);
 });

@@ -170,14 +170,19 @@ def same_seats(people):
     return io.digest(io.encode(sorted((p['device'],p['ticket']) for p in people)))
 
 
+def taking(c,pending):
+    return bool(pending and one(c,"""SELECT 1 FROM journal WHERE id=? AND kind='takeover'
+                AND state IN ('out','seen') AND json_extract(body,'$.continueEditing')=1""",(pending,)))
+
+
 def change(ctx,body):
-    """Joining is local. Only destructive roster changes wait for a Drive round trip."""
+    """Start work immediately, then fence previous editors after checking Drive."""
     db=ctx.db
     mode=body.get('mode')
     rows=body.get('targets')
     require(mode in MOVES and type(rows) is list and 0<len(rows)<=500,'Выберите фрагменты.')
     enter=mode in ('claim','join')
-    if not enter:
+    if mode=='release':
         require(not ctx.team.cfg['paused'],'Возобновите синхронизацию проекта.')
     with db.tx(True) as c:
         device=actor(c)
@@ -216,7 +221,21 @@ def change(ctx,body):
                             'Дождитесь передачи обложки или монтажа.')
             targets.append(dict(n=n,root=s['root'],epoch=seat['epoch'],roster=stamp,head=s['current'],ticket=mine,
                                 **parallel.params(s)))
+        if mode=='takeover':
+            # Use an ordinary additive grant first. The user can submit work
+            # offline. If the roster has moved, only the exclusion is rejected.
+            joins=[t for t in targets if not t['ticket']]
+            if joins:
+                put(c,operation(c,'join',instant=True,targets=joins))
+                apply_seats(db,c)
+                for t in joins:
+                    s=stream(c,t['n'])
+                    t.update(ticket=ticket(s,device),roster=same_seats(members(s)),
+                             epoch=one(c,'SELECT epoch FROM seats WHERE n=?',(t['n'],))['epoch'])
+                    require(t['ticket'],'Состав изменился. Проверьте выбор.')
         msg=operation(c,mode,targets=targets)
+        if mode=='takeover':
+            msg['continueEditing']=True
         if enter:
             msg['instant']=True
         put(c,msg)
@@ -227,9 +246,10 @@ def change(ctx,body):
         else:
             for t in targets:
                 c.execute("UPDATE seats SET pending=?,info='' WHERE n=?",(msg['id'],t['n']))
-                db.log(c,t['n'],'info','Синхронизирую выбор с Диском.',db.get(c,t['n'])['latest'])
+                db.log(c,t['n'],'info','Можно монтировать. Обновляю состав на Диске.' if mode=='takeover'
+                       else 'Освобождаю часть на Диске.',db.get(c,t['n'])['latest'])
     ctx.team.wake.set()
-    return dict(pending=not enter,count=len(targets))
+    return dict(pending=mode=='release',count=len(targets))
 
 
 def checkpoint_id(op,n):
@@ -284,6 +304,8 @@ def apply_seats(db,c):
             else:
                 valid &= bool(counts[n]==t['epoch'] and same_seats(people)==t['roster'] and
                               any(p['device']!=device for p in people))
+                if event.get('continueEditing') is True:
+                    valid &= bool(own and own['ticket']==t['ticket'])
         if valid:
             for t in live:
                 n=t['root']
@@ -291,6 +313,12 @@ def apply_seats(db,c):
                 if mode=='takeover':
                     active[n]=[]
                     barriers[checkpoint_id(idx,t['n'])]=(t['n'],n,t['head'],who,device)
+                    if device==actor(c) and event.get('continueEditing') is True:
+                        # Preserve the shared protocol's new ticket, including
+                        # on an older replica. Rebind our own unfinished work.
+                        c.execute("""UPDATE worktrees SET ticket=? WHERE root=? AND ticket=?
+                                     AND job IN (SELECT id FROM jobs WHERE n=? AND state IN ('queued','running'))""",
+                                  (idx,n,t['ticket'],t['n']))
                 if mode=='release':
                     active[n]=[p for p in active[n] if p['device']!=device]
                 else:
@@ -310,7 +338,8 @@ def apply_seats(db,c):
         mine=any(x['device']==current for x in people)
         lost=ticket(s,current) and not mine and not settled
         lead=people[0] if people else {}
-        info=('Состав изменился. Откройте распределение заново.' if settled and not results[pending]
+        info=('Состав изменился. Вы продолжаете монтаж вместе.' if settled and not results[pending] and mine and taking(c,pending)
+              else 'Состав изменился. Откройте распределение заново.' if settled and not results[pending]
               else 'Часть передана. Черновики и начатый монтаж сохранены.' if lost else '')
         c.execute("UPDATE streams SET members=? WHERE n=?",(enc(people),n))
         c.execute("""UPDATE seats SET holder=?,who=?,epoch=?,stage='',engine='',info=?,pending=? WHERE n=?""",
@@ -457,6 +486,13 @@ def add_checkpoint(c,idx,details):
         return False
     add_node(c,dict(id=idx,root=root,n=n,parents=[head],user=who,device=device,kind='takeover',
                     edition=prev['edition'],stamp=prev['stamp']),prev['vid'])
+    if device==actor(c):
+        # A local render may already be running while the takeover travels.
+        # Advance only our pinned jobs, never a teammate's late result.
+        c.execute("""UPDATE worktrees SET parent=? WHERE root=? AND parent=? AND ticket=?
+                     AND job IN (SELECT id FROM jobs WHERE n=? AND kind='edit' AND state IN ('queued','running'))""",
+                  (idx,root,head,ticket(stream(c,n),device),n))
+        c.execute("UPDATE streams SET current=? WHERE n=? AND root=? AND current=?",(idx,n,root,head))
     return True
 
 
@@ -599,6 +635,16 @@ def obsolete(db,c,msg):
         if (not s or s['root']!=t['root'] or same_seats(members(s))!=t['roster']
                 or seat['epoch']!=t['epoch'] or db.get(c,t['n'])['approved']):
             return True
+        if msg['kind']=='takeover' and msg.get('continueEditing') is True:
+            # Own edits may have finished offline. Only follow that direct
+            # chain. Never take over an unseen cut or a different selection.
+            at=s['current']
+            while at!=t['head']:
+                v=node(c,at)
+                if not v or v['root']!=s['root'] or v['kind']!='cut' or v['device']!=msg['device']:
+                    return True
+                at=json.loads(v['parents'])[0]
+            t['head']=s['current']
         if msg['kind']=='takeover' and (s['current']!=t['head'] or one(c,
                 """SELECT 1 FROM journal j WHERE j.state='seen' AND j.kind IN ('cut','pick','merge')
                    AND json_extract(j.body,'$.root')=? AND NOT EXISTS (SELECT 1 FROM nodes v WHERE v.id=j.id)""",
@@ -631,12 +677,17 @@ def exchange(sync,remote,listing):
         if row['kind'] in MOVES and not joining and not any(name.startswith(prefix+row['id']+'-') for name in listing):
             with db.tx(True) as c:
                 if obsolete(db,c,msg):
-                    why='Состав изменился. Откройте распределение заново.'
+                    why=('Состав или версия изменились. Чужой монтаж сохранён.' if msg.get('continueEditing')
+                         else 'Состав изменился. Откройте распределение заново.')
                     c.execute("UPDATE journal SET state='stale',reason=? WHERE id=?",(why,row['id']))
                     c.execute("UPDATE seats SET pending='',info=? WHERE pending=?",(why,row['id']))
                     for t in msg['targets']:
                         db.log(c,t['n'],'info',why)
                     continue
+                if msg.get('continueEditing'):
+                    # Preserve the exact head across retries after a lost
+                    # upload response, even if an offline cut just completed.
+                    c.execute("UPDATE journal SET body=? WHERE id=? AND state='out'",(enc(msg),row['id']))
         if row['kind'] in ('cut','merge'):
             describe(sync,remote,msg)
         check_op(msg,sync.cfg,len(db.sequence()))
@@ -990,6 +1041,8 @@ def describe_part(c,n,part,device):
         return
     group=members(s)
     own=bool(ticket(s,device))
+    transfer=own and taking(c,one(c,'SELECT pending FROM seats WHERE n=?',(n,))['pending'])
+    part['owner'].update(taking=transfer,pending=part['owner']['pending'] and not transfer)
     part['owner'].update(mine=own,held=bool(group),name=', '.join(p['name'] for p in group),
                          legacy=parallel.active(s),
                          people=[x['name'] for x in group],roster=same_seats(group),root=s['root'],

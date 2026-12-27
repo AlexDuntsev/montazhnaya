@@ -55,7 +55,7 @@ def local(c,n):
     s=one(c,'SELECT holder,pending FROM seats WHERE n=?',(n,))
     stream=branches.stream(c,n)
     owner=branches.ticket(stream,device['value']) if stream else s and s['holder']==device['value']
-    return bool(s and owner and not s['pending'])
+    return bool(s and owner and (not s['pending'] or branches.taking(c,s['pending'])))
 
 
 def guard(c,n):

@@ -259,7 +259,8 @@ function renderNotes(){
  if(data.cloud&&!mine(part)&&!part.approved){
   $('outbox').innerHTML=observerActions(part);
   bindTakeover(part);
-  $('startHere').onclick=enterEditor;
+  $('startHere').onclick=()=>enterEditor();
+  if($('chooseHere'))$('chooseHere').onclick=()=>enterEditor(true);
   if($('suggest'))$('suggest').onclick=()=>post('suggest',{},'Замечания для команды сохранены. Монтаж не запущен.');
   return
  }
@@ -272,16 +273,22 @@ function renderNotes(){
   box+='<p class="approved-info">'+icon('ok')+outcome+'</p><button class="linkbtn" id="reopen">'+icon('undo')+'Вернуть на доработку</button>'
  }else{
   const received=data.cloud?teamNotes(part).length:0;
-  if(received)box+='<button class="'+(open?'linkbtn':'send')+'" id="receivedHere">Выбрать правки команды · '+received+'</button>';
-  if(sent)box+='<p>На правке · '+sent+'. Можно продолжать просмотр.</p>';
+  const quick=received&&ownSelection(part);
+  box=progressCard(part)+box;
+  if(quick)box+='<button class="send" id="startDelivered">Запустить монтаж · '+quick.length+'</button>';
+  if(received)box+='<button class="'+(open||quick?'linkbtn':'send')+'" id="receivedHere">'+(quick?'Выбрать отдельные правки':'Выбрать правки команды · '+received)+'</button>';
   if(j)box+='<button class="linkbtn" id="cancelJob">'+icon('undo')+'Вернуть из очереди</button>';
   if(!latest())box+='<p>Для отправки открой последнюю версию. Таймкоды этой версии сохранятся.</p>';
   if(open)box+='<button id="submit" class="send" '+(!latest()?'disabled':'')+'>'+icon('send')+'Отправить на правку · '+open+'</button>';
   if(open&&latest()&&!isPeer()&&!blockedForReview(part)&&open===part.drafts)box+='<button id="submitApprove" class="linkbtn">'+icon('check')+'Исправить и утвердить</button>';
-  else if(!sent&&!received)box+='<p>Собери замечания за просмотр и отправь их вместе.</p>';
+  else if(!sent&&!received&&!open&&!part.jobs.length&&!part.error&&!part.notes.some(z=>z.resolved===part.latest))box+='<p>Собери замечания за просмотр и отправь их вместе.</p>';
  }
  $('outbox').innerHTML=(data.cloud?takeoverRow(part):'')+box;
  if(data.cloud)bindTakeover(part);
+ if($('startDelivered')){
+  const target=part,selection=ownSelection(target);
+  $('startDelivered').onclick=()=>dispatchHere(target,selection)
+ }
  if($('receivedHere'))$('receivedHere').onclick=()=>teamInbox(part.n);
  if($('submit'))$('submit').onclick=()=>send(false);
  if($('submitApprove'))$('submitApprove').onclick=()=>send(true);
