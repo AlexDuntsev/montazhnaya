@@ -15,7 +15,7 @@ import providers
 import batches
 import ownership
 import branches
-from reviewdb import Conflict, require, load, atomic_json, now, enc, sha
+from reviewdb import Conflict, require, load, atomic_json, now, enc, sha, one
 
 FORMAT = 'montazhnaya/1'
 SETTINGS = 'collaboration.json'
@@ -329,11 +329,34 @@ def receive_stream(db,c,pub):
     return True
 
 
-def apply_state(db,config,doc):
+class ActiveBranches(Conflict):
+    """Wait for a compatible publisher snapshot while retaining active work."""
+
+
+def restore_exclusive(c,doc,has_operations):
+    """An older publisher may resume after a one-off stream snapshot.
+
+    Retire only unused, initial stream pointers. Keep editions, nodes, local
+    notes and all versions. Never discard concurrent work or its ownership.
+    """
+    if any(p.get('stream') for p in doc['parts']) or not one(c,'SELECT 1 FROM streams'):
+        return
+    require(all('owner' in p for p in doc['parts']),'В проекте отсутствуют данные об участниках.')
+    if (has_operations or one(c,'SELECT 1 FROM journal') or
+            one(c,"SELECT 1 FROM nodes WHERE kind!='base'") or
+            one(c,"SELECT 1 FROM jobs WHERE state IN ('queued','running')") or
+            one(c,"SELECT 1 FROM seats WHERE pending!=''") or
+            one(c,"SELECT 1 FROM requests WHERE state IN ('new','sent')")):
+        raise ActiveBranches('Ветки сохранены. Для обмена синхронизируйте обновлённое приложение на основном Mac.')
+    c.execute('DELETE FROM streams')
+
+
+def apply_state(db,config,doc,has_operations=False):
     verify_doc(doc)
     require(doc['id']==config['id'] and len(doc['parts'])==len(db.sequence()),
             'Подключена другая папка. Проект сохранён.')
     with db.tx(True) as c:
+        restore_exclusive(c,doc,has_operations)
         ownership.apply_grants(db,c,config,doc)
         icons=doc.get('covers',{})
         for key,image in icons.items():
@@ -383,7 +406,10 @@ def peer_status(db,data):
     path=db.DATA/'peer-state.json'
     if not path.is_file():
         return
-    doc=load(path)
+    try:
+        doc=verify_doc(load(path))
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,Conflict):
+        return  # Sync.pull recovers the cache from Drive.
     data['generic']=doc['generic'] is True
     data['sections']={p['n']:p['team'] for p in doc['parts'] if p.get('team')}
     data['order']=doc['order']
@@ -532,22 +558,68 @@ class Sync:
             self.state['counter']=counter
         self.state.update(hash=checksum,readyParts={str(p['n']):p['version']['v'] for p in doc['parts']})
 
+    def previous_states(self,remote,history,last):
+        """Recover interrupted imports and the skipped tail on 0.1.2 peers."""
+        path=self.db.DATA/'peer-state.json'
+        try:
+            saved=verify_doc(load(path))
+            require(saved['id']==self.cfg['id'],'Локальная копия другого проекта.')
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,Conflict):
+            saved=None
+        if not last:
+            if not saved:
+                yield 0,remote.read(io.ROOT)
+            return
+        with self.db.tx() as c:
+            branched=bool(one(c,'SELECT 1 FROM streams'))
+        if saved and (not branched or any(p.get('stream') for p in saved['parts'])):
+            return
+
+        # Older clients saved the cursor and document but ignored media and
+        # owners after a publisher returned to exclusive editing. Restore every
+        # intermediate version so that time-coded notes keep their anchors.
+        tail=[]
+        for stamp,digest,name in reversed(history):
+            if stamp>last:
+                continue
+            require(tail or stamp==last,'Жду доступ к истории проекта на Диске.')
+            msg=remote.read('Сессии/'+name,digest)
+            if not branched or any(p.get('stream') for p in msg['parts']):
+                if not tail:
+                    tail.append((stamp,msg))
+                break
+            tail.append((stamp,msg))
+        require(tail,'Не удалось получить историю с Диска. Повторите синхронизацию.')
+        yield from reversed(tail)
+
     def pull(self,remote):
         db=self.db
         rows=remote.listing('Сессии')
         last=self.state.get('counter',0)
-        heads=sorted((int(m[1]),m[2],name) for name in rows if (m:=HEAD.fullmatch(name))
-                     and rows[name]<=io.LIMIT and int(m[1])>last)
-        if heads:
-            # One snapshot can cover several renders. Apply intermediate versions for anchored notes.
-            for stamp,checksum,name in heads:
-                msg=remote.read('Сессии/'+name,checksum)
-                apply_state(db,self.cfg,msg)
-                self.state['counter']=stamp
-                self.state['readyParts']={str(p['n']):p['version']['v'] for p in msg['parts']}
-                self.persist()
-        elif last==0 and not self.state.get('readyParts'):
-            self.state['readyParts']={str(p['n']):p['version']['v'] for p in load(db.DATA/'peer-state.json')['parts']}
+        history=sorted((int(m[1]),m[2],name) for name in rows if (m:=HEAD.fullmatch(name))
+                       and rows[name]<=io.LIMIT)
+        has_operations=any(branches.ENTRY.fullmatch(name) for name in rows)
+        def snapshots():
+            yield from self.previous_states(remote,history,last)
+            for stamp,digest,name in history:
+                if stamp>last:
+                    yield stamp,remote.read('Сессии/'+name,digest)
+
+        blocked=None
+        for stamp,msg in snapshots():
+            try:
+                apply_state(db,self.cfg,msg,has_operations)
+            except ActiveBranches as error:
+                # A later publisher upgrade may already be in this listing.
+                # Do not advance past an incompatible tip or send a stale edit.
+                blocked=error
+                continue
+            blocked=None
+            self.state['counter']=stamp
+            self.state['readyParts']={str(p['n']):p['version']['v'] for p in msg['parts']}
+            self.persist()
+        if blocked:
+            raise blocked
 
         branches.exchange(self,remote,rows)
         ownership.send(self,remote)

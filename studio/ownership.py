@@ -116,6 +116,43 @@ def transfer(db,c,kind,rows,device,name):
 
 
 def change(ctx,body):
+    # Pre-branch publishers arbitrate exclusive seats through work-* and ack.
+    # Never grant a seat optimistically or translate a join into a takeover.
+    if not ctx.peer:
+        return branches.change(ctx,body)
+    db=ctx.db
+    with db.tx(True) as c:
+        if not one(c,'SELECT 1 FROM streams'):
+            mode,items=body.get('mode'),body.get('targets')
+            require(not ctx.team.cfg['paused'],'Возобновите синхронизацию проекта.')
+            require(mode in ('claim','release'),'Совместный монтаж одной части требует обновления основного Mac.')
+            require(type(items) is list and 0<len(items)<=500,'Выберите фрагменты.')
+            targets=[]
+            seen=set()
+            for item in items:
+                n=item.get('n') if type(item) is dict else None
+                require(type(n) is int and n not in seen and n in db.sequence(),'Проверьте выбор.')
+                seen.add(n)
+                p=db.get(c,n)
+                seat=one(c,'SELECT * FROM seats WHERE n=?',(n,))
+                ref=stamp(db,c,n)
+                require(not item.get('root') and p['latest']==item.get('version') and
+                        ref['epoch']==item.get('epoch'),'Состав или версия изменились. Проверьте выбор.')
+                require(not seat['pending'] and not p['busy'] and not busy(c,n),'Дождитесь завершения работы.')
+                if mode=='claim':
+                    require(not p['approved'] and not seat['holder'],'Часть уже занята или утверждена.')
+                else:
+                    guard(c,n)
+                    require(seat['synced']>=ref['v'] and not one(c,
+                            "SELECT 1 FROM requests WHERE state IN ('new','sent') AND kind IN ('art','cut')"),
+                            'Сначала передайте монтаж и обложки на Диск.')
+                targets.append(ref)
+            request=task(c,ctx.team.cfg,mode,dict(targets=targets))
+            for n in seen:
+                c.execute("UPDATE seats SET pending=?,info='' WHERE n=?",(request,n))
+                db.log(c,n,'info','Жду подтверждения основного Mac.',db.get(c,n)['latest'])
+            ctx.team.wake.set()
+            return dict(pending=True,count=len(targets))
     return branches.change(ctx,body)
 
 

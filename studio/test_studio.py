@@ -175,7 +175,8 @@ def run():
  assert len(library.catalog()['projects'])==2+int(db.HAS_PITCH)
  if '--blank'in sys.argv:assert not db.HAS_PITCH and ''not in library.CASES and not db.ROOT.exists()
  http_check(ctx,other)
- from test_team import test_team
+ from test_team import test_team,test_mixed_history
+ test_mixed_history(create(),CASE/'Смена формата')
  test_team(create(),CASE/'Диск',await_jobs)
  from test_branches import test_branches,test_races
  test_branches(create(),CASE/'Общие ветки',await_jobs)

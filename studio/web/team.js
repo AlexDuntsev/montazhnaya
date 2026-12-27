@@ -23,7 +23,8 @@ const actions={
 };
 const availableFor=(p,mode)=>{
  const o=p?.owner;
- if(!o||o.legacy||!p.latest||o.pending||p.busy||p.approved)return false;
+ if(!o||!p.latest||o.pending||p.busy||p.approved)return false;
+ if(o.legacy&&['join','takeover'].includes(mode))return false;
  if(mode==='release')return o.mine&&!o.waiting&&!p.jobs.some(j=>j.id);
  if(mode==='join')return o.held&&!o.mine;
  if(mode==='takeover')return o.held&&(!o.mine||o.people?.length>1);
@@ -41,64 +42,106 @@ function ownerTools(){
  b.classList.toggle('mine',o.mine);
  b.classList.toggle('locked',o.held&&!o.mine);
  const mode=o.mine?'release':o.held?'join':'claim';
- b.textContent=o.legacy?'Обновляю…':o.pending?'Синхронизация…':o.waiting?'Передаю версию…':o.people?.length>1?'Вместе · '+o.people.length:o.mine?'Моя часть':o.held?o.name:'Взять в работу';
- b.disabled=o.legacy||o.pending||pinnedWhileBusy(part);
- b.title=o.info||(o.pending?'Сверяю выбор с Диском':o.people?.length>1?o.name:o.mine?'Освободить часть':o.held?'Подключиться или перехватить · '+o.name:'Взять только этот фрагмент на свой Mac');
+ b.textContent=o.pending?(o.legacy?'Жду основной Mac':'Синхронизация…'):o.waiting?'Передаю версию…':o.people?.length>1?'Вместе · '+o.people.length:o.mine?'Моя часть':o.held?o.name:'Взять в работу';
+ b.disabled=(o.legacy&&o.held&&!o.mine)||o.pending||pinnedWhileBusy(part);
+ b.title=o.info||(o.legacy?'Основной Mac подтверждает выбор. Одну часть монтирует один человек.':o.pending?'Сверяю выбор с Диском':o.people?.length>1?o.name:o.mine?'Освободить часть':o.held?'Подключиться или перехватить · '+o.name:'Взять только этот фрагмент на свой Mac');
  b.onclick=()=>ownershipPanel(mode,true);
 }
 function pinnedWhileBusy(p){return p.busy&&!p.owner?.held}
+let updateAssignments=null;
+$('dialog').addEventListener('close',()=>{updateAssignments=null});
 function ownershipPanel(mode='claim',single=false){
  if(!part||!data?.cloud||!pauseForTools())return;
- const initial=ordered(),chosen=new Set();
+ let initial=ordered(),notice='';
+ const chosen=new Set();
+ const identity=p=>JSON.stringify([p.latest,p.owner?.epoch,p.owner?.root,p.owner?.head,p.owner?.roster,p.owner?.legacy]);
+ const signature=()=>JSON.stringify([!!data.cloud.last,data.cloud.paused,data.cloud.error,ordered().map(p=>[p.n,p.title,p.latest,p.owner,p.approved,p.busy,p.jobs.some(j=>j.id)])]);
+ let previous=signature();
+ let identities=new Map(initial.map(p=>[p.n,identity(p)]));
  const read=t=>initial.find(p=>p.n===t);
  function reset(){
-  chosen.clear();
-  if(availableFor(read(n),mode)&&mode!=='takeover')chosen.add(n)
+  chosen.clear();notice='';
+  if(visible().some(p=>p.n===n)&&availableFor(read(n),mode)&&mode!=='takeover')chosen.add(n)
  }
- reset();
  panel('Распределение частей','<div class="teamform assignPanel"><div class="switch teamseg" id="assignModes">'+
  Object.entries(actions).map(([m,t])=>'<button data-mode="'+m+'">'+t[0]+'</button>').join('')+'</div>'+
- '<p id="assignHint"></p><div class="row"><b id="assignCount"></b><div class="grow"></div><button id="assignOne" class="plain">Текущая</button><button id="assignAll" class="plain">Все свободные</button></div>'+
+ '<p id="assignHint"></p><input type="search" id="assignSearch" aria-label="Поиск по номеру, названию или участнику" placeholder="Номер, название или участник" autocomplete="off"><div class="row"><b id="assignCount"></b><div class="grow"></div><button id="assignOne" class="plain">Текущая</button><button id="assignAll" class="plain">Все свободные</button></div>'+
  '<div id="assignList"></div><p id="assignError" class="warn" hidden></p>'+
- '<div class="row"><span class="hint" id="coord"></span><div class="grow"></div><button class="primary" id="takeParts"></button></div></div>','wide');
+ '<div class="row"><span class="hint" id="coord" aria-live="polite"></span><div class="grow"></div><button class="primary" id="takeParts"></button></div></div>','wide');
  const confirm=$('takeParts'),list=$('assignList');
+ const search=$('assignSearch');
+ function visible(){
+  const q=search.value.trim().toLowerCase();
+  return initial.filter(p=>[number(p.n),p.title,p.owner?.name].join(' ').toLowerCase().includes(q))
+ }
  function render(){
+  const exclusive=initial.every(p=>p.owner?.legacy);
+  if(exclusive&&['join','takeover'].includes(mode)){mode='claim';chosen.clear()}
   const item=actions[mode];
-  const can=initial.filter(p=>availableFor(p,mode));
+  const shown=visible();
+  const can=shown.filter(p=>availableFor(p,mode));
   for(const b of $('assignModes').children){
+   const key=b.dataset.mode;
+   const total=shown.filter(p=>availableFor(p,key)).length;
+   b.textContent=actions[key][0]+' · '+total;
+   b.hidden=exclusive&&['join','takeover'].includes(b.dataset.mode);
    b.classList.toggle('selected',b.dataset.mode===mode);
    b.setAttribute('aria-pressed',String(b.dataset.mode===mode))
   }
-  $('assignHint').textContent=item[1];
-  const warning=data.cloud.paused?'Возобнови синхронизацию в меню «Диск».':initial.some(p=>p.owner?.legacy)?'Жду обновления общего проекта до 0.1.1.':'';
+  $('assignHint').textContent=exclusive?'Выбор подтвердит основной Mac, когда он в сети. Разные части можно монтировать параллельно. Чтобы работать над одной частью вместе, обновите приложение на основном Mac и синхронизируйте проект.':item[1];
+  const warning=data.cloud.paused?'Возобнови синхронизацию в меню «Диск».':data.cloud.error||(isPeer()&&!data.cloud.last?'Сверяю версии и участников с Диском…':'');
   const names=[...new Set(initial.filter(p=>chosen.has(p.n)).map(p=>p.owner.name))].join(', ');
-  $('coord').textContent=warning||(mode==='takeover'?(names?'Монтаж · '+names:'Отметь части, которые хочешь забрать.'):mode==='join'?'Слияние доступно всем участникам части.':'Подтверждение автора не требуется.');
+  $('coord').textContent=warning||notice||(exclusive?'У каждой части один монтажёр.':mode==='takeover'?(names?'Монтаж · '+names:'Отметь части, которые хочешь забрать.'):mode==='join'?'Слияние доступно всем участникам части.':'Подтверждение автора не требуется.');
   $('assignCount').textContent='Выбрано '+chosen.size+' из '+can.length;
+  $('assignOne').hidden=!!search.value.trim();
   $('assignOne').disabled=!availableFor(read(n),mode);
   $('assignAll').hidden=!item[2];
   $('assignAll').disabled=!can.length;
-  $('assignAll').textContent=chosen.size&&chosen.size===can.length?'Снять выбор':item[2];
-  confirm.textContent=item[3]+(chosen.size?' · '+chosen.size:'');
+  $('assignAll').textContent=chosen.size&&chosen.size===can.length?'Снять выбор':search.value.trim()?'Все найденные':item[2];
+  confirm.textContent=(exclusive?(mode==='claim'?'Запросить части':'Освободить'):item[3])+(chosen.size?' · '+chosen.size:'');
   confirm.disabled=!chosen.size||pending||!!warning;
   const scroll=list.scrollTop;
-  list.innerHTML=initial.map(p=>{
+  list.innerHTML=shown.map(p=>{
     const o=p.owner||{};
-    const state=o.pending?'Синхронизация…':p.approved?'Утверждено':o.waiting?'Передаётся':p.fork?'Конфликт · '+who(p):o.activity?.length?'В работе · '+who(p):who(p);
+    const state=o.pending?(o.legacy?'Жду основной Mac':'Синхронизация…'):p.approved?'Утверждено':o.waiting?'Передаётся':p.fork?'Конфликт · '+who(p):o.activity?.length?'В работе · '+who(p):who(p);
     const enabled=availableFor(p,mode);
     const options=mode==='claim'&&availableFor(p,'join')?'<button class="joinHere" data-join="'+p.n+'">Вместе</button>':'';
     return '<div class="assignRow"><label class="batchPick"><input type="checkbox" data-number="'+p.n+'" '+(chosen.has(p.n)?'checked':'')+' '+(enabled?'':'disabled')+'><span>'+number(p.n)+'</span><strong>'+esc(p.title)+'</strong><em class="'+(o.mine?'mine':'')+'">'+esc(state)+'</em></label>'+options+'</div>'
-  }).join('');
+  }).join('')||'<p class="hint">Нет совпадений</p>';
   list.scrollTop=scroll
  }
+ updateAssignments=()=>{
+  if($('assignList')!==list||!$('dialog').open)return;
+  const next=signature();
+  if(next===previous)return;
+  previous=next;
+  const latest=ordered();
+  const before=chosen.size;
+  for(const id of chosen){
+   const item=latest.find(p=>p.n===id);
+   if(!item||!availableFor(item,mode)||identity(item)!==identities.get(id))chosen.delete(id)
+  }
+  initial=latest;
+  const shown=new Set(visible().map(p=>p.n));
+  for(const id of chosen)if(!shown.has(id))chosen.delete(id);
+  identities=new Map(initial.map(p=>[p.n,identity(p)]));
+  if(chosen.size<before)notice='Состав или версия изменились. Проверь выбор.';
+  render()
+ };
+ search.oninput=()=>{
+  const ids=new Set(visible().map(p=>p.n));
+  for(const id of chosen)if(!ids.has(id))chosen.delete(id);
+  notice='';render()
+ };
  list.onclick=e=>{
   const b=e.target.closest('[data-join]');
   if(!b)return;
-  mode='join';chosen.clear();chosen.add(+b.dataset.join);render()
+  mode='join';notice='';chosen.clear();chosen.add(+b.dataset.join);render()
  };
- list.onchange=e=>{const i=+e.target.dataset.number;e.target.checked?chosen.add(i):chosen.delete(i);render()};
+ list.onchange=e=>{notice='';const i=+e.target.dataset.number;e.target.checked?chosen.add(i):chosen.delete(i);render()};
  $('assignOne').onclick=()=>{chosen.clear();if(availableFor(read(n),mode))chosen.add(n);render()};
  $('assignAll').onclick=()=>{
-  const can=initial.filter(p=>availableFor(p,mode));const fill=chosen.size<can.length;
+  notice='';const can=visible().filter(p=>availableFor(p,mode));const fill=chosen.size<can.length;
   chosen.clear();if(fill)for(const p of can)chosen.add(p.n);render()
  };
  $('assignModes').onclick=e=>{let b=e.target.closest('button');if(!b)return;mode=b.dataset.mode;reset();render()};
@@ -106,12 +149,12 @@ function ownershipPanel(mode='claim',single=false){
   if(pending||!chosen.size)return;
   const targets=initial.filter(p=>chosen.has(p.n)).map(p=>({n:p.n,version:p.latest,epoch:p.owner.epoch,root:p.owner.root,head:p.owner.head,roster:p.owner.roster}));
   confirm.disabled=true;
-  const ok=await post('assignment',{mode,targets},'Синхронизирую выбор с Диском · '+targets.length);
+  const ok=await post('assignment',{mode,targets},(initial.every(p=>p.owner?.legacy)?'Жду подтверждения основного Mac · ':'Синхронизирую выбор с Диском · ')+targets.length);
   if($('takeParts')!==confirm)return;
   if(ok){closeModal();filter='all';showLists()}
   else{warn('assignError',$('toast').textContent);render()}
  };
- render();
+ reset();render();
  if(single)list.querySelector('[data-number="'+n+'"]')?.scrollIntoView({block:'center'})
 }
 $('chooseParts').onclick=()=>ownershipPanel();
@@ -120,6 +163,7 @@ function observerActions(p){
  const count=p.notes.filter(x=>x.state==='draft'&&!x.author).length;
  const pending=p.notes.some(x=>x.state==='sending'),sent=p.notes.some(x=>x.state==='delivered');
  let status=o?.pending?'Сверяю состав с Диском.':o?.held?'Монтаж · '+o.name+'. Нажми на кнопку рядом с версией, чтобы подключиться или перехватить часть.':'Часть свободна. Возьми её в работу для монтажа на этом Mac.';
+ if(o?.legacy)status=o.pending?'Запрос ждёт подтверждения основного Mac.':o.held?'Монтирует '+o.name+'. Можно передать замечания.':'Запроси свободную часть. Основной Mac подтвердит выбор, когда будет в сети.';
  if(pending)status='Замечания сохранены до подключения Диска.';
  else if(sent)status='Замечания уже на Диске.';
  if(o?.info)status=o.info;
@@ -194,6 +238,7 @@ function teamHeader(){
  el.querySelector('span').textContent=d?(isPeer()?'Соавтор':'Диск'):'Диск';
  el.title=d?(d.paused?'Обмен на паузе':d.error||d.pending||(d.last?'Синхронизировано · '+timeStr(d.last):'Диск подключён')):'Совместная работа · ⌘G';
  ownerTools();
+ updateAssignments?.();
  $('provider').hidden=!part;
  $('provider').querySelector('span').textContent=engineName(mine(part)?part:null);
  $('provider').title='На этом Mac · '+engineName(mine(part)?part:null);

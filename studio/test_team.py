@@ -355,3 +355,93 @@ def test_team(host, folder, await_jobs):
     blocked(lambda:remote.download('Видео/'+fil.name,folder/'corrupt','0'*64))
     assert not (folder/'corrupt').exists()
     print('OK — two computers, offline queue, unique delivery, batch atomicity, cover, verified media and a returned cut',flush=True)
+
+
+def test_mixed_history(host,folder):
+    """The publisher briefly upgraded, then published two edits from its older Mac."""
+    import copy
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    publisher=team.Sync(host,team.configure(host.db,conn,'Автор'))
+    publisher.sync()
+    remote=io.Mirror(folder)
+    original=remote.read(io.ROOT)
+    peer=guest(host,conn)
+    # Simulate the persisted cursor of 0.1.2 and a second editor with
+    # a real, not-yet-published claim that must survive a fallback.
+    library.CASES.pop(peer.key)
+    cached=guest(host,conn)
+    library.CASES.pop(cached.key)
+    active=guest(host,conn)
+    library.CASES.update({peer.key:peer,cached.key:cached})
+    active.act(dict(action='assignment',mode='claim',targets=[dict(epoch=0,**addr(active,2))]))
+    def publish(doc,i):
+        digest=io.digest(io.encode(doc))
+        remote.write(f'Сессии/state-{i:016}-{digest}.json',doc)
+        peer.team.sync()
+
+    old=copy.deepcopy(original)
+    for p in old['parts']:
+        p.pop('stream')
+    third=old['parts'][0]['version']
+    third.update(v=3,label='v03',film=old['parts'][2]['version']['film'])
+    old['parts'][1]['owner']=dict(device=tag(),epoch=1,name='Редактор')
+    note(peer,0,'Сохранить привязку')
+    publish(old,1)
+    first=peer.snapshot()['parts']
+    assert first[0]['versions'][0]['label']=='v03', 'Остался старый монтаж после смены протокола'
+    assert first[1]['owner']['name']=='Редактор'
+    assert first[0]['notes'][0]['version']!=first[0]['latest']
+    fourth=copy.deepcopy(old)
+    fourth['parts'][0]['version'].update(v=4,label='v04',film=old['parts'][1]['version']['film'])
+    publish(fourth,2)
+    assert peer.snapshot()['parts'][0]['versions'][0]['label']=='v04'
+    assert peer.snapshot()['cloud']['readyParts']['0']==4
+    cached.team.state.update(counter=2)
+    db.atomic_json(cached.db.DATA/'peer-state.json',fourth)
+    cached.team.sync()
+    recovered=cached.snapshot()['parts'][0]
+    assert [v['label'] for v in recovered['versions']][:2]==['v04','v03']
+    blocked(active.team.sync)
+    assert active.snapshot()['parts'][2]['owner']['pending']
+    # A publisher can return to the same seed after a compatibility snapshot.
+    # Replay an unchanged part in branched mode without losing its node.
+    upgraded=copy.deepcopy(fourth)
+    for i,p in enumerate(upgraded['parts']):
+        seed=copy.deepcopy(original['parts'][i]['stream'])
+        if i!=2:
+            seed.update(root=tag(),sha=p['version']['film']['sha'],owner=p['owner']['device'],
+                        name=p['owner']['name'],epoch=p['owner']['epoch'],edition=p['version']['v'])
+        p['stream']=seed
+    team.apply_state(cached.db,cached.team.cfg,upgraded)
+    assert not cached.snapshot()['parts'][2]['owner'].get('legacy')
+    assert cached.snapshot()['parts'][0]['versions'][0]['label']=='v04'
+    # A missing JSON cache is recoverable from the verified remote snapshot.
+    (peer.db.DATA/'peer-state.json').unlink()
+    peer.team.sync()
+    assert db.load(peer.db.DATA/'peer-state.json')==fourth
+    def assign(n,mode='claim',epoch=0):
+        return peer.act(dict(action='assignment',mode=mode,targets=[dict(epoch=epoch,**addr(peer,n))]))
+    blocked(lambda:assign(1,epoch=1))
+    blocked(lambda:assign(1,'takeover',1))
+    blocked(lambda:assign(2,epoch=7))
+    assert assign(2)['pending']
+    peer.team.sync()
+    assert not peer.snapshot()['parts'][2]['owner']['mine']
+    msg=remote.read('Сессии/'+next(k for k in remote.listing('Сессии') if k.startswith('work-')))
+    assert msg['kind']=='claim' and msg['targets'][0]['n']==2
+    fourth['parts'][2]['owner']=dict(device=msg['device'],epoch=1,name='Соавтор')
+    fourth['ack']=[dict(id=msg['id'],device=msg['device'],ok=1)]
+    publish(fourth,3)
+    owner=peer.snapshot()['parts'][2]['owner']
+    assert owner['mine'] and not owner['pending']
+    assert assign(2,'release',1)['pending']
+    blocked(lambda:assign(2,'release',1))
+    # The same publisher may upgrade again. A real claim in the journal
+    # protects concurrent work, but must not block a later stream snapshot.
+    digest=io.digest(io.encode(upgraded))
+    remote.write(f'Сессии/state-{4:016}-{digest}.json',upgraded)
+    active.team.sync()
+    assert active.snapshot()['parts'][0]['versions'][0]['label']=='v04'
+    assert active.snapshot()['parts'][2]['owner']['mine']
+    print('OK — mixed publisher history, anchored draft, exclusive claim, confirmation and release',flush=True)

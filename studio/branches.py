@@ -104,8 +104,14 @@ def reset(c,n,seed=None):
     c.execute('INSERT OR IGNORE INTO editions VALUES(?,?,?)',(root,n,enc(seed)))
     c.execute('INSERT OR REPLACE INTO streams VALUES(?,?,?,?,?,?)',
               (n,root,enc(seed),enc(people),root,enc([root])))
-    c.execute("INSERT INTO nodes VALUES(?,?,?,?,?,'','','base',NULL,?,?)",
-              (root,root,n,v['id'],'[]',seed['edition'],v['stamp']))
+    existing=node(c,root)
+    if existing:
+        saved=one(c,'SELECT seed FROM editions WHERE root=?',(root,))
+        require(existing['n']==n and existing['kind']=='base' and existing['vid']==v['id']
+                and json.loads(saved['seed'])==seed,'Изменилась основа сохранённой ветки.')
+    else:
+        c.execute("INSERT INTO nodes VALUES(?,?,?,?,?,'','','base',NULL,?,?)",
+                  (root,root,n,v['id'],'[]',seed['edition'],v['stamp']))
     if not migrating:
         c.execute("UPDATE seats SET pending='',holder=?,who=?,epoch=?,info='',stage='',engine='',synced=? WHERE n=?",
                   (seed['owner'],seed['name'],seed['epoch'],v['v'],n))
