@@ -3,7 +3,7 @@ const engines={codex:'Codex',claude:'Claude Code',antigravity:'Antigravity',loca
 const personalCount=p=>p.notes.filter(z=>z.state==='draft'&&!z.author).length;
 const isPeer=()=>data?.cloud?.role==='peer';
 const engineKey=p=>p?.provider||data?.provider||'codex';
-const engineName=(p,current=false)=>engines[current?(p?.jobs.find(j=>j.kind==='edit')?.provider||engineKey(p)):engineKey(p)]||'Сессия';
+const engineName=(p,current=false)=>engines[current?(p?.jobs.find(j=>['edit','resolve','restore'].includes(j.kind))?.provider||engineKey(p)):engineKey(p)]||'Сессия';
 const noteLabel=(z,done)=>({draft:z.author?'От соавтора':'Черновик',sending:'На этом Mac',delivered:'Ждёт запуска',received:'Ждёт запуска',
  sent:part.jobs.some(j=>j.id===z.job&&j.state==='queued')?'В очереди':'В работе',done:done?'Учтено · '+esc(done):'Учтено'})[z.state]||'';
 const mine=p=>!data?.cloud||!!p?.owner?.mine&&!p.owner.pending;
@@ -214,6 +214,9 @@ function progressCard(p){
  }
  if(p.error)return status('failed','Монтаж остановлен');
  if(sent.length)return status('editing','В работе у команды · '+sent.length);
+ const ready=p.versions?.find(v=>v.id===p.latest);
+ if(ready?.revisionJob||ready?.merged)return status('finished','Готово к просмотру · '+ready.label)+
+  (waiting||drafts?'<p>Отдельные правки ждут запуска · '+(waiting+drafts)+'</p>':'');
  if(waiting||drafts)return status('waiting','Монтаж не запущен');
  if(p.latest&&p.notes.some(z=>z.state==='done'&&z.resolved===p.latest)){
   const label=p.versions.find(v=>v.id===p.latest)?.label;
@@ -225,7 +228,7 @@ function ownSelection(p){
  const notes=teamNotes(p);
  if(!latest()||p.approved||p.busy||p.error||p.fork||p.jobs.length||personalCount(p)||!notes.length||notes.length>500||
     notes.some(z=>!z.ownDelivery||z.version!==p.latest))return null;
- const rows=notes.map(z=>({id:z.id,latest:p.latest,version:z.version,nonce:z.nonce,text:z.text}));
+ const rows=notes.map(z=>({id:z.id,latest:p.latest,version:z.version,nonce:z.nonce,text:z.text,refs:z.refs}));
  return new Blob([JSON.stringify(rows)]).size<510000?rows:null
 }
 async function dispatchHere(target,selection){
@@ -265,7 +268,8 @@ async function enterEditor(choose=false){
 }
 
 function sessionProvider(p,job){
- const ready=data.cloud?.readyParts?.[p.n]===lastV(p)?.v;
+ if(job?.revision)return '<div class="sessionEngine"><span>'+(job.revision==='animate'?'Вставка анимации':'Восстановление версии')+' · На Mac</span></div>';
+ const ready=!p.owner?.waiting&&data.cloud?.readyParts?.[p.n]===lastV(p)?.v;
  return '<div class="sessionEngine"><span>'+esc(engineName(p,true))+(data.cloud?' · '+(ready?'На Диске':'Ждёт Диск'):' · На Mac')+'</span>'+
  (mine(p)?'<button class="plain" id="changeEngine">Сменить</button>':'')+'</div>'
 }
@@ -284,6 +288,7 @@ function teamInbox(only=null){
   const timing=z.whole?'Весь фрагмент':(z.lane==='raw'?'Исходник':'Монтаж')+' · '+tc(z.at,true)+(z.until?' – '+tc(z.until-1,true):'');
   return '<div class="incomingLine"><label><input type="checkbox" value="'+z.id+'" '+(p.approved?'disabled':'')+'><div>'+
    '<b>'+number(p.n)+' · '+esc(p.title)+'</b><small>'+esc(z.author)+' · '+esc(label)+' · '+timing+'</small><p>'+esc(z.text)+'</p>'+
+   '<small>'+(z.edited||z.stamp?esc(timeStr(z.edited||z.stamp)):'Дата не указана')+(z.refs?.length?' · Референсы · '+z.refs.length:'')+'</small>'+
    (p.approved?'<strong>Сначала верни часть в работу</strong>':p.latest!==z.version?'<strong>К предыдущей версии</strong>':'')+
    '</div></label><button class="plain" data-open="'+z.id+'">Показать</button></div>'
  }).join('')+'</div><p id="inboxError" class="warn" hidden></p>'+
@@ -314,7 +319,7 @@ function teamInbox(only=null){
  };
  box.onclick=async()=>{
   if(pending||!selected.size)return;
-  const selection=rows.filter(r=>selected.has(r.z.id)).map(({p,z})=>({id:z.id,latest:p.latest,version:z.version,nonce:z.nonce,text:z.text}));
+  const selection=rows.filter(r=>selected.has(r.z.id)).map(({p,z})=>({id:z.id,latest:p.latest,version:z.version,nonce:z.nonce,text:z.text,refs:z.refs}));
   if(new TextEncoder().encode(JSON.stringify(selection)).length>510000){warn('inboxError','Слишком много текста. Отправь в два приёма.');return}
   box.disabled=true;
   const ok=await post('dispatch',{selection},'Передано в монтаж · '+selection.length);

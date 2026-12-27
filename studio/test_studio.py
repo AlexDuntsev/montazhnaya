@@ -37,13 +37,21 @@ def http_check(ctx,other):
   def get(path,body=None,**extra):
    client=http.client.HTTPConnection(host,port,timeout=10)
    headers={'X-Pitch-Request':server.TOKEN,**extra}
-   if body is not None:headers['Content-Type']='application/json'
-   client.request('GET'if body is None else'POST',path,None if body is None else json.dumps(body),headers)
+   if body is not None:headers['Content-Type']='application/octet-stream' if isinstance(body,bytes) else 'application/json'
+   client.request('GET'if body is None else'POST',path,body if body is None or isinstance(body,bytes) else json.dumps(body),headers)
    res=client.getresponse();data=res.read();client.close()
    return res,data
   try:
    page=get('/')[1];assert b'/projects.js'in page and b'__TOKEN__' not in page and server.VERSION.encode() in page and b'__APP_VERSION__' not in page
-   for path in ('/projects.js','/app.js','/team.js','/team.css','/font.ttf','/icon.svg','/app.css'):assert get(path)[0].status==200
+   for path in ('/projects.js','/app.js','/team.js','/team.css','/font.ttf','/icon.svg','/app.css','/references.js','/references.css',
+                '/revisions.js','/animations.js','/animations.css'):assert get(path)[0].status==200
+   import revisions
+   assert server.TOKEN.encode() in get('/animations.html')[1]
+   for effect in revisions.EFFECTS:
+    for suffix in ('.png','-thumb.png'):
+     im,png=get('/motion/'+effect+suffix)
+     assert im.status==200 and im.getheader('Content-Type')=='image/png' and png.startswith(b'\x89PNG')
+   assert get('/motion/no-such-effect.png')[0].status==404
    q='?project='+ctx.key
    res,body=get('/api/state'+q);state=json.loads(body)
    assert res.status==200 and state['key']==ctx.key and state['final']['frames']==72
@@ -68,8 +76,27 @@ def http_check(ctx,other):
     assert get(path,Range=f'bytes={len(sample)}-')[0].status==416
    q2='?project='+other.key
    p=other.snapshot()['parts'][0]
-   note=dict(action='save',n=0,version=p['latest'],lane='film',at=2,text='Тест',nonce=uuid.uuid4().hex)
+   pic=Path(record['poster']).read_bytes()
+   def upload(name,data=pic):
+    return get('/api/reference'+q2,data,**{'X-Reference-Name':name})
+   response,body=upload('example.jpg')
+   assert response.status==200,body
+   sample=json.loads(body)
+   assert sample==dict(name='example.jpg',size=len(pic),sha=hashlib.sha256(pic).hexdigest())
+   assert upload('wrong.png')[0].status==409
+   assert upload('..%2Fslide.jpg')[0].status==409
+   assert upload('abc.sh')[0].status==409
+   ref='/media/reference/'+sample['sha']+'.jpg'
+   assert get(ref+q2,Range='bytes=8-20')[1]==pic[8:21] and get(ref+q)[0].status==404
+   note=dict(action='save',n=0,version=p['latest'],lane='film',at=2,text='Тест',nonce=uuid.uuid4().hex,refs=[sample])
+   assert get('/api/action'+q,dict(note,version=vid))[0].status==409
+   assert get('/api/action'+q2,dict(note,refs=[dict(sample,sha='a'*64)]))[0].status==409
    assert get('/api/action'+q2,note)[0].status==200
+   z=other.snapshot()['parts'][0]['notes'][0]
+   assert z['refs']==[sample] and z['stamp']>0
+   assert get('/api/action'+q2,dict(note,action='amend',id=z['id'],text='Другая подпись'))[0].status==200
+   amended=other.snapshot()['parts'][0]['notes'][0]
+   assert amended['edited']>=z['stamp'] and amended['stamp']==z['stamp'] and amended['refs']==[sample]
    assert other.snapshot()['parts'][0]['drafts']==1 and not ctx.snapshot()['parts'][0]['drafts']
    assert get('/api/action'+q2,dict(action='approve',n=0,version=p['latest']))[0].status==409
    print('OK — desktop HTTP, media seeking, separate projects and comments',flush=True)
@@ -189,7 +216,12 @@ def run():
  assert len(library.catalog()['projects'])==2+int(db.HAS_PITCH)
  if '--blank'in sys.argv:assert not db.HAS_PITCH and ''not in library.CASES and not db.ROOT.exists()
  http_check(ctx,other)
- from test_branches import test_direct,test_publisher_changes,test_guide,test_batch_entry
+ from test_branches import test_direct,test_publisher_changes,test_guide,test_batch_entry,test_references,test_revisions,test_legacy_rework
+ from test_branches import test_join_during_render
+ test_join_during_render(create(),CASE/'Подключение во время монтажа',await_jobs)
+ test_legacy_rework(create(),CASE/'Старое утверждение',await_jobs)
+ test_revisions(create(),CASE/'История',await_jobs)
+ test_references(create(),CASE/'Референсы',await_jobs)
  test_batch_entry(create(),CASE/'Общие правки')
  test_guide(create(),CASE/'Общее оформление')
  test_publisher_changes(create(),CASE/"Старая публикация",await_jobs)

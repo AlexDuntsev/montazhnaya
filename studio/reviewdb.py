@@ -90,6 +90,8 @@ def init():
   CREATE TABLE IF NOT EXISTS jobs(
    id INTEGER PRIMARY KEY,n INTEGER NOT NULL REFERENCES parts(n),version INTEGER NOT NULL REFERENCES versions(id),
    state TEXT NOT NULL,kind TEXT NOT NULL,approve INTEGER DEFAULT 0,detail TEXT,stamp INTEGER,started INTEGER,ended INTEGER,output INTEGER,attempt INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS revision_jobs(
+   job INTEGER PRIMARY KEY REFERENCES jobs(id),kind TEXT NOT NULL,spec TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS notes(
    id INTEGER PRIMARY KEY,n INTEGER NOT NULL REFERENCES parts(n),version INTEGER NOT NULL REFERENCES versions(id),
    lane TEXT NOT NULL,at INTEGER NOT NULL,until INTEGER,src INTEGER,text TEXT NOT NULL,stamp INTEGER NOT NULL,
@@ -100,6 +102,7 @@ def init():
   CREATE TABLE IF NOT EXISTS guide_changes(
    rev TEXT PRIMARY KEY, entry TEXT NOT NULL, meta TEXT NOT NULL, jpeg BLOB, remote TEXT NOT NULL DEFAULT '');
   CREATE TABLE IF NOT EXISTS guide_runs(job INTEGER PRIMARY KEY, stamp TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS reference_files(sha TEXT,name TEXT,size INTEGER,PRIMARY KEY(sha,name));
   CREATE TABLE IF NOT EXISTS sessions(
    n INTEGER NOT NULL REFERENCES parts(n),provider TEXT NOT NULL,sid TEXT NOT NULL,
    PRIMARY KEY(n,provider),UNIQUE(provider,sid));
@@ -113,8 +116,15 @@ def init():
    if field not in {x[1] for x in c.execute('PRAGMA table_info('+table+')')}:
     c.execute('ALTER TABLE '+table+' ADD COLUMN '+field+' '+kind)
   migrate('jobs','provider',"TEXT NOT NULL DEFAULT 'codex'")
+  migrate('jobs','submitter','TEXT')
+  migrate('versions','submitted_by','TEXT')
+  migrate('versions','publisher_stamp','INTEGER')
+  migrate('versions','local_archive','INTEGER NOT NULL DEFAULT 0')
   migrate('parts','provider','TEXT')
   migrate('notes','author','TEXT')
+  migrate('notes','edited','INTEGER')
+  migrate('notes','refs',"TEXT NOT NULL DEFAULT '[]'")
+  migrate('notes','refs_local','INTEGER NOT NULL DEFAULT 0')
   migrate('notes','whole','INTEGER NOT NULL DEFAULT 0')
   migrate('parts','cover','TEXT')
   c.execute("INSERT OR IGNORE INTO preferences VALUES('provider',?)",((BOARD or {}).get('provider','codex'),))
@@ -197,10 +207,19 @@ def register(n,v,label,file,summary,raw=None,chapter=None,approved=False,drive='
    require(digest==prev['sha'],'Нельзя подменять согласованную версию')
    return prev['id']
   vid=c.execute('INSERT INTO versions(n,v,label,path,first,frames,raw,raw_start,raw_frames,source,spans,summary,sha,poster,stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(n,v,label,str(file),first,frames,str(raw)if raw else None,rs,rf,source,enc(spans),summary,digest,str(img),now())).lastrowid
+  if job:
+   c.execute("UPDATE versions SET submitted_by=(SELECT submitter FROM jobs WHERE id=? AND n=?) WHERE id=?",(job,n,vid))
+  elif transfer:
+   import collaboration
+   c.execute("UPDATE versions SET submitted_by=?,stamp=? WHERE id=?",(collaboration.author(transfer['user']),collaboration.valid_int(transfer['version']['stamp'],10**16),vid))
   if move_latest:
    if job:
     j=one(c,"SELECT * FROM jobs WHERE id=? AND n=? AND state='running'",(job,n))
     require(j,'Сессия была остановлена. Монтаж сохранён отдельно.')
+    if j['kind']=='restore':
+     import revisions
+     revisions.commit_restore(sys.modules[__name__],c,j,p)
+     p=get(c,n)
     if ownership.identity(c) and branches.pinned(c,job):
      raised=branches.capture(sys.modules[__name__],c,j,vid,portable_plan,(chapter or {}).get('slides'),direct)
      c.execute("UPDATE notes SET state='done',resolved=? WHERE job=?",(vid,job))
@@ -239,6 +258,8 @@ def export_job(c,n,vid,kind='edit',approve=False):
  if kind in ('edit','resolve'):ownership.guard(c,n)
  provider=(get(c,n)['provider'] or default_provider(c)) if kind in ('edit','resolve') else 'codex' if kind=='publish'else 'local'
  job=c.execute("INSERT INTO jobs(n,version,state,kind,approve,detail,stamp,provider) VALUES(?,?,'queued',?,?,?,?,?)",(n,vid,kind,int(approve),'Ожидает свободную сессию',now(),provider)).lastrowid
+ if kind in ('edit','resolve','restore'):
+  c.execute("UPDATE jobs SET submitter=(SELECT value FROM preferences WHERE key='actor') WHERE id=?",(job,))
  if kind=='edit' and ownership.identity(c):branches.bind(c,job,n)
  return job
 def finish_job(c,jid,ok,body):
@@ -266,6 +287,7 @@ def safe_text(q):
  require(0<len(s)<=6000,'Напишите замечание до 6000 знаков')
  return s
 def act(body):
+ import references
  n=body.get('n');vid=body.get('version');a=body.get('action')
  if a=='provider':return choose_provider(body)
  require(type(n)==int and type(vid)==int,'Неверный номер фрагмента или версии')
@@ -275,6 +297,7 @@ def act(body):
    nonce=body.get('nonce')
    require(isinstance(nonce,str)and re.fullmatch('[a-zA-Z0-9-]{8,90}',nonce),'Некорректный запрос')
    if one(c,'SELECT id FROM notes WHERE nonce=?',(nonce,)):return {}
+   require(not v['local_archive'],'Сначала восстанови архивный монтаж как новую версию.')
    require(not p['approved'],'Для правок верните фрагмент в работу')
    lane=body.get('lane');at=body.get('at');until=body.get('until')
    require(lane in ('film','raw'),'Нет такой дорожки')
@@ -283,13 +306,20 @@ def act(body):
    require(until is None or type(until)==int and at<until<=length,'Выберите конец после начала')
    src=source_for(v,lane,at,c)
    note=c.execute('INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce) VALUES(?,?,?,?,?,?,?,?,?)',(n,vid,lane,at,until,src,safe_text(body.get('text')),now(),nonce)).lastrowid
+   if 'refs' in body:
+    refs=references.attach(sys.modules[__name__],c,body['refs'])
+    c.execute('UPDATE notes SET refs=?,refs_local=1 WHERE id=?',(refs,note))
    log(c,n,'note','Замечание к '+('монтажу'if lane=='film'else'записи')+' · '+tc(at),vid)
    return {'id':note}
   if a in ('amend','discard'):
    row=one(c,"SELECT * FROM notes WHERE n=? AND id=? AND version=? AND state='draft'",(n,body.get('id'),vid))
    require(row,'Эту правку уже передали в работу')
    if a=='discard':c.execute("UPDATE notes SET state='removed' WHERE id=?",(row['id'],))
-   else:c.execute('UPDATE notes SET text=? WHERE id=?',(safe_text(body.get('text')),row['id']))
+   else:
+    if 'refs' in body:
+     refs=references.attach(sys.modules[__name__],c,body['refs'],json.loads(row['refs']))
+     c.execute('UPDATE notes SET refs=?,refs_local=1 WHERE id=?',(refs,row['id']))
+    c.execute('UPDATE notes SET text=?,edited=? WHERE id=?',(safe_text(body.get('text')),now(),row['id']))
    log(c,n,'note','Замечание снято'if a=='discard'else'Замечание изменено',vid)
    return {}
   require(vid==p['latest'],'Уже есть новая версия. Откройте её для проверки.')
@@ -314,7 +344,9 @@ def act(body):
   if a=='retryEdit':
    require(not p['approved']and not p['busy'],'Задача уже обрабатывается')
    require(not one(c,"SELECT id FROM jobs WHERE n=? AND state IN ('running','queued')",(n,)),'Задача уже принята')
-   require(one(c,"SELECT id FROM jobs WHERE n=? AND version=? AND state='failed' AND kind='edit'",(n,vid)),'Нет редактирования для повтора')
+   last=one(c,"SELECT id FROM jobs WHERE n=? AND version=? AND state='failed' AND kind='edit' ORDER BY id DESC LIMIT 1",(n,vid))
+   require(last,'Нет редактирования для повтора')
+   require(not one(c,'SELECT 1 FROM revision_jobs WHERE job=?',(last['id'],)),'Повтори действие в истории или библиотеке анимаций.')
    require(not one(c,"SELECT id FROM notes WHERE n=? AND state='draft'",(n,)),'Передайте сохранённые правки')
    return {'job':export_job(c,n,vid)}
   if a=='retry':
@@ -322,7 +354,7 @@ def act(body):
    require(j and p['approved']==vid and not one(c,"SELECT id FROM jobs WHERE n=? AND state IN ('running','queued')",(n,)),'Нет задачи для повтора')
    return {'job':export_job(c,n,vid,j['kind'])}
   if a=='cancel':
-   j=one(c,"SELECT * FROM jobs WHERE n=? AND id=? AND state='queued' AND kind IN ('edit','resolve')",(n,body.get('job')))
+   j=one(c,"SELECT * FROM jobs WHERE n=? AND id=? AND state='queued' AND kind IN ('edit','resolve','restore')",(n,body.get('job')))
    require(j,'Сессия уже взяла замечания в работу')
    c.execute("UPDATE notes SET state='draft',job=NULL WHERE job=?",(j['id'],))
    c.execute("UPDATE jobs SET state='cancelled' WHERE id=?",(j['id'],))
@@ -340,14 +372,21 @@ def section_names():
    sections.update({n:name for n in team.get('blocks',[])})
  return sections
 def snapshot():
+ import references
  with tx()as c:
   preferred=default_provider(c)
   sessions=select(c,'SELECT n,provider FROM sessions')
   parts=select(c,'SELECT n,title,latest,approved,stage,busy,touched,drive,uploaded,provider,cover FROM parts ORDER BY n')
-  versions=select(c,'SELECT id,n,v,label,first,frames,raw_start,raw_frames,source,summary,stamp,spans FROM versions ORDER BY n,v DESC')
-  notes=select(c,"SELECT * FROM notes WHERE state!='removed' ORDER BY id DESC")
+  versions=select(c,"""SELECT id,n,v,label,first,frames,raw_start,raw_frames,source,summary,stamp,spans,
+           local_archive AS archive,submitted_by AS by,(SELECT j.id FROM jobs j JOIN revision_jobs r ON r.job=j.id
+           WHERE j.output=versions.id LIMIT 1) AS revisionJob,
+           EXISTS(SELECT 1 FROM jobs WHERE output=versions.id AND jobs.n=versions.n
+           AND jobs.kind IN ('edit','resolve','restore')) AS localEdit FROM versions ORDER BY n,v DESC""")
+  notes=references.unpack(select(c,"SELECT * FROM notes WHERE state!='removed' ORDER BY id DESC"))
+  for z in notes:z.pop('refs_local',None)
   events=select(c,'SELECT * FROM events ORDER BY id DESC LIMIT 1500')
-  jobs=select(c,'SELECT * FROM jobs WHERE state!="cancelled" ORDER BY id DESC LIMIT 500')
+  jobs=select(c,"""SELECT j.*,r.kind AS revision FROM jobs j LEFT JOIN revision_jobs r ON r.job=j.id
+                  WHERE j.state!='cancelled' ORDER BY j.id DESC LIMIT 500""")
   intro=branches.intro_maps(c) if paired_intro() else {}
   for v in versions:
    v['spans']=intro.get(v['id']) or json.loads(v['spans']or'[]')

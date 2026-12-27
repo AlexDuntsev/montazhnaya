@@ -506,6 +506,287 @@ def test_direct(host,folder,await_jobs,legacy):
     print('OK — immediate offline edits, serialized reconnect, two preserved cuts and merge', 'legacy' if legacy else 'current',flush=True)
 
 
+def test_join_during_render(host,folder,await_jobs):
+    """A second peer joins while an older exclusive edit is completing."""
+    import driveio
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    team.Sync(host,team.configure(host.db,conn,'Автор'))
+    sync(host)
+    remote=driveio.Mirror(folder)
+    doc=remote.read(driveio.ROOT)
+    for p in doc['parts']:
+        p.pop('stream')
+    (folder/driveio.ROOT).write_bytes(driveio.encode(doc))
+    a,b=peers(host,conn)
+    grant=dict(device=a.team.cfg['device'],epoch=3,name='Первый')
+    doc['parts'][0]['owner']=grant
+    def publish(i):
+        digest=driveio.digest(driveio.encode(doc))
+        remote.write(f'Сессии/state-{i:016}-{digest}.json',doc)
+    publish(1)
+    sync(a,b)
+    with patch.object(a,'jobs',None):
+        cut(a,0,4,8)
+    assert part(a,0)['jobs'][0]['state']=='queued'
+    b.act(dict(action='assignment',mode='join',targets=[dict(epoch=3,**addr(b,0))]))
+    cut(b,0,12,18,await_jobs)
+    sync(b,a)
+    assert part(b,0)['owner']['mine']
+    a.jobs.kick()
+    await_jobs(a)
+    assert tip(a,0)['frames']==26
+    a.team.adjust({'name':'Новое имя'})
+    sync(a,a)
+    assert set(part(a,0)['owner']['people'])=={'Первый','Второй'}
+    sent=[remote.read('Сессии/'+f.name) for f in (folder/'Сессии').glob('work-*.json')]
+    cuts=[x for x in sent if x['kind']=='cut']
+    assert len(cuts)==1 and cuts[0]['base']['epoch']==3,[(x['kind'],x.get('base')) for x in sent]
+    assert part(a,0)['owner']['waiting']
+    msg=cuts[0]
+    assert msg['user']==msg['version']['by']=='Первый'
+    doc['parts'][0]['version']=msg['version']
+    doc['ack']=[dict(id=msg['id'],device=msg['device'],ok=1)]
+    publish(2)
+    sync(a,b)
+    roots=[]
+    for peer in (a,b):
+        fork=part(peer,0)['fork']
+        assert fork['base']['frames']==30
+        assert {head['frames']:head['by'] for head in fork['heads']}=={26:'Первый',24:'Второй'}
+        roots.append({head['id'] for head in fork['heads']})
+        assert len(part(peer,0)['versions'])==3
+        assert not part(peer,0)['owner']['waiting']
+    assert roots[0]==roots[1]
+    print('OK — join during a legacy render preserves both v02 cuts, credits and original grant',flush=True)
+
+
+def test_legacy_rework(host,folder,await_jobs):
+    """Match the pre-stream publisher even if two peers reopen it offline."""
+    import driveio
+    # Prepare a normal existing v02 before enabling sharing. Only this
+    # approved version will reach the older guest through the root document.
+    with host.db.tx() as c:
+        original=host.db.version(c,0,host.db.get(c,0)['latest'])
+    cut(host,0,4,8,await_jobs)
+    host.act(dict(action='approve',**addr(host,0)))
+    await_jobs(host)
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    team.Sync(host,team.configure(host.db,conn,'Автор'))
+    sync(host)
+    remote=driveio.Mirror(folder)
+    first=remote.read(driveio.ROOT)
+    for p in first['parts']:
+        p.pop('stream')
+    (folder/driveio.ROOT).write_bytes(driveio.encode(first))
+    a,b=peers(host,conn)
+    sync(a,b)
+    # A recovered archive film can have no review track. The shared
+    # recording and its exact bounds must survive restoration.
+    old=a.db.register(0,1,'v01',original['path'],'Архив',move_latest=False)
+    with a.db.tx(True) as c:
+        c.execute('UPDATE versions SET local_archive=1 WHERE id=?',(old,))
+        # A legacy editor created the same film before the publisher
+        # registered its copy. Local completion dates are not a shared ID.
+        c.execute('UPDATE versions SET stamp=stamp-55000 WHERE n=0 AND v=2')
+    assert tip(a,0)['label']=='v02' and part(a,0)['approved']
+    a.act(dict(action='restoreVersion',source=old,approved=addr(a,0)['version'],**addr(a,0)))
+    b.act(dict(action='returnToWork',**addr(b,0)))
+    await_jobs(a)
+    sync(a,b,a,b)
+    assert next(v for v in part(a,0)['versions'] if v['id']==old)['archive']
+    assert not tip(a,0)['archive']
+    blocked(lambda:a.act(dict(action='save',nonce=tag(),n=0,version=old,lane='film',at=0,text='Архив')))
+    assert list((folder/'Сессии').glob('rework-*.json'))
+    assert not list((folder/'Сессии').glob('work-*.json'))
+    for editor in (a,b):
+        team.apply_state(editor.db,editor.team.cfg,first)
+        p=part(editor,0)
+        assert not p['approved'] and set(p['owner']['people'])=={'Первый','Второй'}
+        v=tip(editor,0)
+        assert v['label']=='v03' and v['frames']==30 and v['raw_frames']==original['raw_frames']
+        assert not v['spans'] and len(p['versions'])==(3 if editor is a else 2)
+    for editor in (a,b):
+        library.CASES.pop(editor.key)
+    try:
+        late=guest(host,conn)
+        sync(late)
+        assert tip(late,0)['label']=='v03' and not part(late,0)['approved']
+    finally:
+        library.CASES.update({a.key:a,b.key:b})
+    sync(host,a,b)
+    assert all(tip(editor,0)['label']=='v03' and not part(editor,0)['approved'] for editor in (host,a,b))
+    assert not any(part(ctx,0)['jobs'] for ctx in (host,a,b))
+    # A missing archive or failed output never revokes the existing approval.
+    with host.db.tx() as c:
+        saved=host.db.version(c,2,host.db.get(c,2)['latest'])
+    grab(host,'claim',2)
+    cut(host,2,5,11,await_jobs)
+    sync(host,a)
+    host.act(dict(action='approve',**addr(host,2)))
+    await_jobs(host)
+    sync(host,a)
+    approved=part(a,2)['approved']
+    previous=next(x for x in part(a,2)['versions'] if x['v']==saved['v'])
+    with patch.object(a.worker,'combine_review',side_effect=OSError('full volume')):
+        r=a.act(dict(action='restoreVersion',source=previous['id'],approved=approved,**addr(a,2)))
+        await_jobs(a,r['job'])
+    sync(a,host)
+    assert part(a,2)['approved']==approved and part(host,2)['approved']
+    print('OK — restored legacy approval from a local film without raw, two editors and a late join',flush=True)
+
+
+def check_motion_frames(db):
+    """Run the actual FFmpeg timing filter on a sheet with numbered cells."""
+    import subprocess
+    import revisions
+    sheet=bytes([x//8+8*(y//8) for y in range(48) for x in range(64)])
+    for count in (6,7,11,31,48,73,180):
+        graph=revisions.filter_graph(dict(start=3,frames=count,x=2,y=2,size=122))
+        timing=graph.split('untile=')[1].split('scale')[0]
+        args=[db.BIN/'ffmpeg','-nostdin','-v','error','-f','rawvideo','-pix_fmt','gray',
+              '-s','64x48','-framerate',f'30/{count}','-i','pipe:0','-vf',
+              'untile='+timing+'crop=1:1:0:0','-f','rawvideo','-pix_fmt','gray','-']
+        got=subprocess.run(args,input=sheet,capture_output=True,check=True).stdout
+        assert got==bytes(48*i//count for i in range(count))
+
+
+def test_revisions(host,folder,await_jobs):
+    """A co-editor restores a previously accepted film. Its payload is byte identical."""
+    import av
+    import driveio
+    check_motion_frames(host.db)
+    def packets(v,stream):
+        with av.open(v['path']) as f:
+            return [bytes(pkt) for pkt in f.demux(f.streams[stream]) if pkt.size]
+    def movie(ctx,i):
+        with ctx.db.tx() as c:
+            return ctx.db.version(c,0,i)
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    team.Sync(host,team.configure(host.db,conn,'Автор'))
+    sync(host)
+    a,b=peers(host,conn)
+    sync(a,b)
+    original=movie(a,part(a,0)['latest'])
+    a.team.media(original,'film')
+    grab(host,'claim',0)
+    cut(host,0,9,13,await_jobs)
+    sync(host,a,b)
+    for n in (0,1):
+        host.act(dict(action='approve',**addr(host,n)))
+        await_jobs(host)
+    sync(host,a,b)
+    rev=addr(a,0)
+    latest=movie(a,rev['version'])
+    assert latest['frames']==26 and part(a,0)['approved']==latest['id']
+    blocked(lambda:a.act(dict(action='restoreVersion',source=original['id'],**rev)))
+    blocked(lambda:a.act(dict(action='restoreVersion',source=addr(a,1)['version'],approved=rev['version'],**rev)))
+    assert part(a,0)['approved'] and not part(a,0)['owner']['mine']
+    with patch.object(a,'jobs',None):
+        a.act(dict(action='restoreVersion',source=original['id'],approved=rev['version'],**rev))
+        assert part(a,0)['approved']==rev['version'] and not part(a,0)['owner']['mine']
+    a.jobs.kick()
+    await_jobs(a)
+    assert not part(a,0)['approved'] and part(a,0)['owner']['mine']
+    restored=movie(a,addr(a,0)['version'])
+    assert restored['frames']==30 and restored['label']=='v03' and restored['sha']!=original['sha']
+    for stream in (0,1):
+        assert packets(original,stream)==packets(restored,stream)
+    assert a.db.sha(original['path'])==original['sha']
+    blocked(lambda:a.act(dict(action='returnToWork',**rev)))
+    sync(a,b,host,a,b)
+    with host.db.tx() as c:
+        assert host.db.version(c,0,host.db.get(c,0)['latest'])['submitted_by']=='Первый'
+    for ctx in (host,a,b):
+        assert not part(ctx,0)['approved'] and tip(ctx,0)['label']=='v03' and tip(ctx,0)['frames']==30
+        assert tip(ctx,0)['by']=='Первый' and not part(ctx,0).get('fork')
+        assert part(ctx,1)['approved']
+    # Unapprove on a peer and reapprove exactly the same bytes. An old action
+    # must not silently reopen that version a second time on another Mac.
+    a.act(dict(action='returnToWork',**addr(a,1)))
+    sync(a,b,host,a,b)
+    assert all(not part(ctx,1)['approved'] for ctx in (a,b,host))
+    assert not part(a,1)['jobs']
+    grab(a,'release',1)
+    sync(a,host)
+    host.act(dict(action='approve',**addr(host,1)))
+    await_jobs(host)
+    sync(host,b,a,host,b)
+    assert all(part(ctx,1)['approved'] for ctx in (a,b,host))
+    # These are deterministic renders, not agent work. Drafts are not consumed.
+    note(a,0,'Личное замечание')
+    old=tip(a,0)
+    spec=dict(effect='ring',start=4,frames=18,x=720,y=300,size=480)
+    for bad in [dict(effect='../wrong'),dict(x=-1),dict(start=28),dict(frames=0),dict(size=91)]:
+        blocked(lambda:a.act(dict(action='animate',animation={**spec,**bad},**addr(a,0))))
+    a.act(dict(action='animate',animation=spec,**addr(a,0)))
+    await_jobs(a)
+    result=movie(a,addr(a,0)['version'])
+    assert result['frames']==old['frames'] and packets(result,1)==packets(restored,1)
+    with av.open(result['path']) as c:
+        levels=[]
+        for frame in c.decode(video=0):
+            plane=frame.planes[0]
+            levels.append(max(bytes(plane)[300*plane.line_size:780*plane.line_size]))
+    assert len(levels)==30 and levels[12]>180 and max(levels[:4]+levels[22:])<130,levels
+    assert part(a,0)['drafts']==1 and not part(a,0)['sent']
+    sync(a,b,host,a,b)
+    assert tip(host,0)['label']=='v04' and not any(z['text']=='Личное замечание' for z in part(b,0)['notes'])
+    print('OK — co-editor reopens and restores exactly, stale approval is fenced, local animation and private draft',flush=True)
+
+
+def test_references(host,folder,await_jobs):
+    """Local only until explicitly sent. A different Mac can preview and use the exact attachment."""
+    import references,io
+    folder.mkdir()
+    conn=dict(mirror=str(folder))
+    team.Sync(host,team.configure(host.db,conn,'Автор'))
+    sync(host)
+    a,b=peers(host,conn)
+    sync(a,b)
+    with host.db.tx() as c:
+        jpeg=Path(host.db.version(c,0,host.db.get(c,0)['latest'])['poster']).read_bytes()
+    ref=references.upload(a.db,'Пример.jpg',io.BytesIO(jpeg),len(jpeg))
+    a.act(dict(action='save',text='Только эту плашку',refs=[ref],at=9,lane='film',nonce=tag(),**addr(a,0)))
+    made=part(a,0)['notes'][0]['stamp']
+    sync(a,b,host)
+    assert not list((folder/'Видео').glob('ref-*')) and not part(b,0)['notes']
+    a.act(dict(action='suggest',**addr(a,0)))
+    sync(a,b,host,b)
+    assert len(list((folder/'Видео').glob('ref-*')))==1
+    for editor in (b,host):
+        z=part(editor,0)['notes'][0]
+        assert z['stamp']==made and z['refs']==[ref] and z['author']=='Первый'
+        assert references.materialize(editor,ref).read_bytes()==jpeg
+    grab(b,'claim',0)
+    z=part(b,0)['notes'][0]
+    with patch.object(b,'jobs',None):
+        selection=[dict(id=z['id'],text=z['text'],nonce=z['nonce'],version=z['version'],
+                        latest=part(b,0)['latest'],refs=z['refs'])]
+        blocked(lambda:b.act(dict(action='dispatch',selection=[dict(selection[0],refs=[])])))
+        b.act(dict(action='dispatch',selection=selection))
+        task=part(b,0)['jobs'][0]['id']
+        work=b.db.DATA/'jobs'/str(task)/'Правка'
+        work.mkdir(parents=True)
+        prompt=references.prepare(b.db,dict(id=task,n=0,kind='edit'),work)
+        packet=json.loads((work/'references.json').read_text())
+        assert 'references.json' in prompt and len(packet)==1 and packet[0]['note']==z['id']
+        assert (work/packet[0]['file']).read_bytes()==jpeg and str(a.db.DATA) not in str(packet)
+        b.act(dict(action='cancel',job=task,**addr(b,0)))
+    # Author of review is the editor who sent that version, not a commenter or current owner.
+    grab(a,'claim',1)
+    cut(a,1,2,6,await_jobs)
+    sync(a,b,host)
+    for editor in (a,b,host):
+        assert tip(editor,1)['by']=='Первый',tip(editor,1)
+    grab(b,'takeover',1)
+    sync(b,a,host,b)
+    assert tip(b,1)['by']=='Первый'
+    print('OK — private references, team delivery, preserved timestamps and actual review author',flush=True)
+
+
 def test_batch_entry(host,folder):
     """The same explicit batch can include personal, free and co-edited parts."""
     folder.mkdir()

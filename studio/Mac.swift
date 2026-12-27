@@ -3,6 +3,7 @@ import WebKit
 import UniformTypeIdentifiers
 final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate, WKUIDelegate {
     var window:NSWindow!
+    var animationWindow:NSWindow?
     var view:WKWebView!
     var engine:Process?
     let fm=FileManager.default
@@ -120,20 +121,69 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{window.makeKeyAndOrderFront(nil);return true}
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{return false}
-    func windowWillClose(_ notification:Notification){js("document.querySelector('video')?.pause();if(typeof saveDraft=='function')saveDraft()")}
+    func windowWillClose(_ notification:Notification){
+        if let closing=notification.object as? NSWindow,closing===animationWindow {
+            if let web=closing.contentView as? WKWebView {
+                web.evaluateJavaScript("document.querySelector('video')?.pause()")
+                web.configuration.userContentController.removeScriptMessageHandler(forName:"mac")
+            }
+            animationWindow=nil
+            return
+        }
+        js("document.querySelector('video')?.pause();if(typeof saveDraft=='function')saveDraft()")
+        animationWindow?.close()
+    }
+    func openAnimations(_ fields:[String:Any]){
+        let project=projectID()
+        guard fields["project"] as? String==project,let n=fields["n"] as? Int,(0...499).contains(n),
+              let version=fields["version"] as? Int,version>0,let frame=fields["frame"] as? Int,frame>=0,
+              let duration=fields["length"] as? Int,duration>=0 else{return}
+        var request=URLComponents(url:base.appendingPathComponent("animations.html"),resolvingAgainstBaseURL:false)!
+        request.queryItems=[URLQueryItem(name:"project",value:project),URLQueryItem(name:"n",value:String(n)),
+                            URLQueryItem(name:"version",value:String(version)),URLQueryItem(name:"frame",value:String(frame)),
+                            URLQueryItem(name:"length",value:String(duration))]
+        guard let url=request.url else{return}
+        if animationWindow==nil {
+            let config=WKWebViewConfiguration()
+            config.mediaTypesRequiringUserActionForPlayback=[]
+            config.userContentController.add(self,name:"mac")
+            let preview=WKWebView(frame:.zero,configuration:config)
+            preview.underPageBackgroundColor=NSColor(calibratedWhite:0.065,alpha:1)
+            preview.navigationDelegate=self
+            let box=window.screen?.visibleFrame ?? NSRect(x:0,y:0,width:1400,height:900)
+            let panel=NSWindow(contentRect:NSMakeRect(0,0,min(box.width-44,1220),min(box.height-62,790)),
+                               styleMask:[.titled,.resizable,.closable,.miniaturizable],backing:.buffered,defer:false)
+            panel.title="Анимации — Монтажная"
+            panel.appearance=window.appearance
+            panel.backgroundColor=window.backgroundColor
+            panel.minSize=NSSize(width:810,height:600)
+            panel.isReleasedWhenClosed=false
+            panel.contentView=preview
+            panel.delegate=self
+            panel.center()
+            panel.setFrameAutosaveName("AnimationFrame")
+            animationWindow=panel
+        }
+        if let web=animationWindow?.contentView as? WKWebView,web.url != url {
+            web.load(URLRequest(url:url))
+        }
+        animationWindow?.makeKeyAndOrderFront(nil)
+    }
     func applicationWillTerminate(_ notification:Notification){shuttingDown=true;if engine?.isRunning==true{engine?.terminate()}}
     func js(_ script:String){view.evaluateJavaScript(script,completionHandler:nil)}
     func send(_ payload:[String:Any]){
         guard let b=try? JSONSerialization.data(withJSONObject:payload),let s=String(data:b,encoding:.utf8)else{return}
         js("window.macEvent && window.macEvent("+s+")")
     }
+    let referenceTypes=["png","jpg","jpeg","gif","webp","heic","heif","avif","mp4","mov","m4v","webm","mp3","m4a","aac","wav","ogg","flac","pdf"]
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
         guard frame.isMainFrame,frame.securityOrigin.host=="127.0.0.1",frame.securityOrigin.port==48261 else{completionHandler(nil);return}
         let panel=NSOpenPanel()
-        panel.allowedContentTypes=[.jpeg,.png,.heic,.webP]
+        let refs=parameters.allowsMultipleSelection
+        panel.allowedContentTypes=refs ? referenceTypes.compactMap{UTType(filenameExtension:$0)} : [.jpeg,.png,.heic,.webP]
         panel.canChooseDirectories=false
-        panel.allowsMultipleSelection=false
-        panel.title="Выбрать обложку"
+        panel.allowsMultipleSelection=refs
+        panel.title=refs ? "Прикрепить референсы" : "Выбрать обложку"
         panel.beginSheetModal(for: window){ result in completionHandler(result == .OK ? panel.urls : nil) }
     }
     func chooseSyncFolder(){
@@ -161,6 +211,16 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
     func userContentController(_ userContentController:WKUserContentController,didReceive message:WKScriptMessage){
         guard message.frameInfo.isMainFrame,message.frameInfo.securityOrigin.host=="127.0.0.1",message.frameInfo.securityOrigin.port==48261,let m=message.body as? [String:Any]else{return}
         switch m["action"] as? String{
+        case "animations":
+            guard message.webView===view else{return}
+            openAnimations(m)
+        case "showAnimation":
+            guard let preview=animationWindow?.contentView as? WKWebView,message.webView===preview,
+                  m["project"] as? String==projectID(),
+                  let bytes=try? JSONSerialization.data(withJSONObject:m),let payload=String(data:bytes,encoding:.utf8) else{return}
+            js("window.showAnimation && window.showAnimation("+payload+")")
+            animationWindow?.close()
+            window.makeKeyAndOrderFront(nil)
         case "choose":chooseMedia()
         case "syncFolder":chooseSyncFolder()
         case "googleLogin":
@@ -178,15 +238,26 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         case "folder":showFolder()
         case "sources":reveal(subdir:"Проверка исходников")
         case "result":reveal(subdir:"Выпуск")
-        case "save":
-            guard let vid=m["vid"]as? Int,vid>0,let name=m["name"]as? String else{return}
+        case "save","saveReference":
             let key=projectID()
-            guard (m["project"] as? String ?? "")==key else{return}
-            let panel=NSSavePanel();panel.allowedContentTypes=[.mpeg4Movie]
+            guard let name=m["name"] as? String,(m["project"] as? String ?? "")==key else{return}
+            let panel=NSSavePanel()
+            let path:String
+            if m["action"] as? String == "saveReference" {
+                let ext=(name as NSString).pathExtension.lowercased()
+                guard let sha=m["sha"] as? String,sha.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,
+                      referenceTypes.contains(ext),let type=UTType(filenameExtension:ext) else{return}
+                path="media/reference/\(sha).\(ext)"
+                panel.allowedContentTypes=[type]
+            } else {
+                guard let vid=m["vid"]as? Int,vid>0 else{return}
+                path="media/\(vid)/download"
+                panel.allowedContentTypes=[.mpeg4Movie]
+            }
             panel.nameFieldStringValue=(name as NSString).lastPathComponent
             panel.beginSheetModal(for:window){ [weak self] answer in
                 guard answer == .OK,let file=panel.url,let self=self else{return}
-                var parts=URLComponents(url:self.base.appendingPathComponent("media/\(vid)/download"),resolvingAgainstBaseURL:false)!
+                var parts=URLComponents(url:self.base.appendingPathComponent(path),resolvingAgainstBaseURL:false)!
                 if !key.isEmpty {parts.queryItems=[URLQueryItem(name:"project",value:key)]}
                 guard let u=parts.url else{return}
                 URLSession.shared.downloadTask(with:u){source,response,error in
@@ -227,6 +298,7 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
     @objc func projects(){window.makeKeyAndOrderFront(nil);js("document.getElementById('projects').click()")}
     @objc func newProject(){window.makeKeyAndOrderFront(nil);js("if(window.newProject)window.newProject()")}
     @objc func cloudProject(){js("document.getElementById('cloud').click()")}
+    @objc func animations(){js("if(typeof openAnimations=='function')openAnimations()")}
     @objc func batchEdit(){js("if(window.massEdit)window.massEdit()")}
     @objc func hotkeys(){js("document.getElementById('keys').click()")}
     @objc func addNote(){js("if(typeof comment=='function')comment()")}
@@ -244,6 +316,7 @@ final class Studio: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKN
         add(file,"Новый проект…",#selector(newProject),"n",true);add(file,"Открыть проект…",#selector(projects),"o",true);add(file,"Показать в Finder",#selector(showFolder),"",true)
         add(file,"Совместная работа…",#selector(cloudProject),"g",true)
         add(file,"Массовые правки…",#selector(batchEdit),"b",true)
+        add(file,"Анимации…",#selector(animations),"",true)
         file.addItem(.separator());add(file,"Закрыть окно",#selector(NSWindow.performClose(_:)),"w")
         let edit=menu("Правка")
         for (title,name,key) in [("Отменить","undo:","z"),("Повторить","redo:","Z"),("Вырезать","cut:","x"),("Копировать","copy:","c"),("Вставить","paste:","v"),("Выделить всё","selectAll:","a")]{add(edit,title,NSSelectorFromString(name),key)}

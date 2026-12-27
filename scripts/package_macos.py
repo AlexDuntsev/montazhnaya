@@ -22,10 +22,11 @@ PYLIB = f'python{sys.version_info.major}.{sys.version_info.minor}'
 PYTHON = Path(sys.base_prefix)
 BACKEND = (
     'server.py', 'library.py', 'reviewdb.py', 'slots.py', 'workers.py',
-    'styleguide.py',
+    'styleguide.py', 'references.py', 'revisions.py',
     'project.py', 'assemble.py', 'providers.py', 'driveio.py', 'collaboration.py', 'batches.py', 'bootstrap.py', 'ownership.py', 'portable.py', 'branches.py', 'reconcile.py', 'parallel.py',
 )
-WEB = ('index.html', 'app.css', 'app.js', 'projects.js', 'team.js', 'team.css', 'icon.svg', 'font.ttf')
+WEB = ('index.html', 'app.css', 'app.js', 'projects.js', 'team.js', 'team.css', 'references.js', 'references.css',
+       'revisions.js', 'animations.html', 'animations.css', 'animations.js', 'icon.svg', 'font.ttf')
 
 
 def run(*args, **kwargs):
@@ -79,6 +80,7 @@ def bundle(app: Path, work: Path):
         shutil.copy2(CODE / name, engine)
     for name in WEB:
         shutil.copy2(CODE / 'web' / name, engine / 'web')
+    shutil.copytree(CODE / 'web' / 'motion', engine / 'web' / 'motion', ignore=shutil.ignore_patterns('.*'))
     target = ['-swift-version', '5', '-target', 'arm64-apple-macosx14.0']
     run('xcrun', 'swiftc', *target, '-O', CODE / 'Mac.swift', '-framework', 'Cocoa',
         '-framework', 'WebKit', '-o', contents / 'MacOS' / 'Montage')

@@ -16,6 +16,7 @@ import batches
 import ownership
 import branches
 import parallel
+import references
 from reviewdb import Conflict, require, load, atomic_json, now, enc, sha, one
 
 FORMAT = 'montazhnaya/1'
@@ -62,6 +63,8 @@ def verify_doc(doc):
 
 
 def verify_media(v):
+    if v.get('by') is not None:
+        author(v['by'])
     valid_int(v['v'],999999,1)
     short_text(v['label'],45)
     short_text(v['summary'] or ' ',1200)
@@ -141,7 +144,7 @@ def packet(db, config, cache, covers=False):
             job = db.one(c,"SELECT state,kind,provider FROM jobs WHERE n=? AND state IN ('running','queued') ORDER BY state DESC,id LIMIT 1",(n,))
             active[n] = (v, p['approved']==p['latest'],job,p['provider'] or db.default_provider(c))
         ownership.read_owners(db,c,public)
-        rows = db.select(c,"""SELECT x.n,x.lane,x.at,x.until,x.text,x.nonce,x.state,x.author,x.stamp,x.whole,v.v,v.sha,f.v AS done,f.sha AS done_sha
+        rows = db.select(c,"""SELECT x.n,x.lane,x.at,x.until,x.text,x.nonce,x.state,x.author,x.stamp,x.edited,x.refs,x.whole,v.v,v.sha,f.v AS done,f.sha AS done_sha
               FROM notes x JOIN versions v ON v.id=x.version LEFT JOIN versions f ON f.id=x.resolved
               WHERE x.nonce IS NOT NULL AND (x.author IS NOT NULL OR (x.id>? AND x.state IN ('sent','done')))
               ORDER BY x.id DESC LIMIT 3000""",(config['since'],))
@@ -149,6 +152,8 @@ def packet(db, config, cache, covers=False):
         v,accepted,job,provider = active[n]
         pub = public['parts'][n]
         info = {k:v[k] for k in ('v','label','first','frames','raw_start','raw_frames','source','stamp')}
+        if v.get('submitted_by'):
+            info['by']=v['submitted_by']
         info.update(spans=json.loads(v['spans']or'[]'),summary=(v['summary']or'')[:1000])
         info['slides']=(db.MEDIA/f"{n:02}"/f"v{v['v']:03}"/'slide.json').is_file()
         if covers and v['poster']:
@@ -162,10 +167,11 @@ def packet(db, config, cache, covers=False):
             files.append((descriptor,Path(v['path' if lane=='film' else 'raw'])))
             info[lane] = descriptor
         pub.update(version=verify_media(info),accepted=accepted,job=job,provider=provider)
-    for r in rows:
+    for r in references.unpack(rows):
         r['author'] = r['author'] or config['name']
         if r['state']=='removed':
             r['text']='Замечание снято'
+            r.pop('refs',None)
     public['notes'] = rows
     return public,files
 
@@ -222,8 +228,9 @@ def receive(db,config,doc,filename):
             src=db.source_for(v,lane,at,c)
             ins=c.execute("""INSERT OR IGNORE INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,whole,state)
                              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                          (n,v['id'],lane,at,end,src,text,now(),nonce,who,int(row.get('whole')==1),state))
+                          (n,v['id'],lane,at,end,src,text,valid_int(row.get('stamp',0),10**16),nonce,who,int(row.get('whole')==1),state))
             if ins.rowcount:
+                references.import_fields(c,row,nonce,v['id'])
                 new.append(ins.lastrowid)
         c.execute('INSERT INTO received(name) VALUES(?)',(filename,))
         if not new:
@@ -234,12 +241,12 @@ def receive(db,config,doc,filename):
 
 def enqueue(db, config, c, n, ids):
     placeholders=','.join('?'*len(ids))
-    notes=db.select(c,"""SELECT x.at,x.until,x.lane,x.text,x.nonce,x.whole,v.v,v.sha
+    notes=db.select(c,"""SELECT x.at,x.until,x.lane,x.text,x.nonce,x.whole,x.stamp,x.edited,x.refs,v.v,v.sha
                FROM notes x JOIN versions v ON v.id=x.version
                WHERE x.n=? AND x.state='draft' AND x.id IN ("""+placeholders+") ORDER BY x.id",[n,*ids])
     require(notes,'Сначала сохраните замечания.')
     batch=uuid.uuid4().hex
-    doc=dict(format=FORMAT,id=config['id'],author=config['name'],n=n,batch=batch,notes=notes)
+    doc=dict(format=FORMAT,id=config['id'],author=config['name'],n=n,batch=batch,notes=references.unpack(notes))
     data=io.encode(doc)
     require(len(data)<=io.LIMIT,'Отправьте меньше правок за один раз.')
     name=f'edit-{batch}-{io.digest(data)}.json'
@@ -260,11 +267,12 @@ def queue_batch(db, config, body):
     return {}
 
 
-def send_pending(db, remote):
+def send_pending(db, remote, sync=None):
     with db.tx() as c:
         rows=db.select(c,'SELECT * FROM exchange WHERE sent=0 ORDER BY rowid')
     for row in rows:
         doc=json.loads(row['content'])
+        references.send(db,remote,doc['notes'],sync)
         remote.write('Сессии/'+row['name'],doc)
         with db.tx(True) as c:
             c.execute('UPDATE exchange SET sent=1 WHERE name=?',(row['name'],))
@@ -281,6 +289,8 @@ def mirror_version(db,c,pub):
     row=db.one(c,'SELECT * FROM versions WHERE n=? AND v=?',(n,v['v']))
     if row:
         require(row['sha']==v['film']['sha'],'Версии с одним номером отличаются. Текущая копия сохранена.')
+        if v.get('by'):
+            c.execute('UPDATE versions SET submitted_by=COALESCE(submitted_by,?) WHERE id=?',(author(v['by']),row['id']))
         return row['id']
     base=db.MEDIA/f'{n:03}'/f"v{v['v']:03}"
     base.mkdir(parents=True,exist_ok=True)
@@ -301,6 +311,8 @@ def mirror_version(db,c,pub):
                    v['raw_start'],v['raw_frames'],v['source'],enc(v['spans']),v['summary'],v['film']['sha'],
                    str(cover),valid_int(v['stamp'],10**16))).lastrowid
     meta={k:v.get(k) for k in ('film','raw','slides')}
+    if v.get('by'):
+        c.execute('UPDATE versions SET submitted_by=? WHERE id=?',(author(v['by']),vid))
     c.execute('INSERT INTO objects(vid,metadata) VALUES(?,?)',(vid,enc(meta)))
     db.log(c,n,'version','Получена версия '+v['label'],vid)
     return vid
@@ -315,6 +327,12 @@ def receive_stream(db,c,config,pub):
         if parallel.active(old):
             parallel.snapshot(db,c,pub,old)
         return bool(old)
+    if old and json.loads(old['seed']).get('resumeOf') and seed.get('closed'):
+        import revisions
+        # A delayed approval snapshot must not undo the local explicit return.
+        if json.loads(old['seed'])['resumeOf']==revisions.identity(n,dict(
+                sha=seed['sha'],stamp=pub['version']['stamp']),dict(root=seed['root'],seed=enc(seed))):
+            return True
     if old and old['root']==seed['root']:
         require(json.loads(old['seed'])==seed,'Изменилось начало ветки.')
         return True
@@ -348,7 +366,7 @@ def restore_exclusive(c,doc,has_operations):
     notes and all versions. Never discard concurrent work or its ownership.
     """
     if any(p.get('stream') for p in doc['parts']) or not one(c,
-            "SELECT 1 FROM streams WHERE json_extract(seed,'$.parallel') IS NULL"):
+            "SELECT 1 FROM streams WHERE json_extract(seed,'$.parallel') IS NULL AND json_extract(seed,'$.resumeOf') IS NULL"):
         return
     require(all('owner' in p for p in doc['parts']),'В проекте отсутствуют данные об участниках.')
     if (has_operations or one(c,'SELECT 1 FROM journal') or
@@ -357,7 +375,22 @@ def restore_exclusive(c,doc,has_operations):
             one(c,"SELECT 1 FROM seats WHERE pending!=''") or
             one(c,"SELECT 1 FROM requests WHERE state IN ('new','sent')")):
         raise ActiveBranches('Ветки сохранены. Для обмена синхронизируйте обновлённое приложение на основном Mac.')
-    c.execute("DELETE FROM streams WHERE json_extract(seed,'$.parallel') IS NULL")
+    c.execute("DELETE FROM streams WHERE json_extract(seed,'$.parallel') IS NULL AND json_extract(seed,'$.resumeOf') IS NULL")
+
+
+def remember_approvals(c,doc):
+    """Old publishers registered a second completion date after downloading.
+
+    All Macs must derive a reopen from that same receipt. Keep the editor's
+    own creation time unchanged for display in history.
+    """
+    for pub in doc['parts']:
+        if pub.get('accepted') is not True:
+            continue
+        v=pub['version']
+        c.execute('''UPDATE versions SET publisher_stamp=? WHERE n=? AND sha=? AND local_archive=0
+                     AND id=(SELECT approved FROM parts WHERE n=?)''',
+                  (valid_int(v['stamp'],10**16),pub['n'],v['film']['sha'],pub['n']))
 
 
 def apply_state(db,config,doc,has_operations=False):
@@ -390,6 +423,7 @@ def apply_state(db,config,doc,has_operations=False):
             if (vid,approved)!=(p['latest'],p['approved']):
                 c.execute("UPDATE parts SET latest=?,approved=?,stage='',touched=? WHERE n=?",
                           (vid,approved,now(),n))
+        remember_approvals(c,doc)
         for r in doc['notes']:
             n=valid_int(r['n'],499)
             v=db.one(c,'SELECT * FROM versions WHERE n=? AND sha=? ORDER BY v=? DESC LIMIT 1',(n,r['sha'],r['v']))
@@ -401,13 +435,15 @@ def apply_state(db,config,doc,has_operations=False):
             done=(db.one(c,'SELECT id FROM versions WHERE n=? AND sha=?',(n,r['done_sha'])) if r.get('done_sha') else
                   db.one(c,'SELECT id FROM versions WHERE n=? AND v=?',(n,r.get('done'))))
             src=db.source_for(v,lane,at,c)
-            c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
+            saved=c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(nonce) DO UPDATE SET
                          state=excluded.state,resolved=excluded.resolved,text=excluded.text
                          WHERE notes.state NOT IN ('draft','done') AND (notes.state!='sent' OR notes.job IS NULL OR excluded.state='done')
                          AND notes.version=excluded.version""",
                       (n,v['id'],lane,at,end,src,text,valid_int(r['stamp'],10**16),nonce,author(r['author']),
                        state,done['id'] if done else None,int(r.get('whole')==1)))
+            if saved.rowcount:
+                references.import_fields(c,r,nonce,v['id'])
     atomic_json(db.DATA/'peer-state.json',doc)
 
 
@@ -433,7 +469,8 @@ def peer_status(db,data):
             WHERE x.job IS NULL AND x.state IN ('sending','delivered','received')
               AND x.author=json_extract(e.content,'$.author') AND x.text=json_extract(r.value,'$.text')
               AND x.lane=json_extract(r.value,'$.lane') AND x.at=json_extract(r.value,'$.at')
-              AND x.until IS json_extract(r.value,'$.until') AND x.whole=json_extract(r.value,'$.whole')""")}
+              AND x.until IS json_extract(r.value,'$.until') AND x.whole=json_extract(r.value,'$.whole')
+              AND json(x.refs)=COALESCE(json_extract(r.value,'$.refs'),'[]')""")}
     for part in data['parts']:
         for z in part['notes']:
             if z['id'] in local_notes:
@@ -468,6 +505,14 @@ class Sync:
         self.peer=cfg['role']=='peer'
         init_tables(db)
         ownership.install(db,cfg)
+        if self.peer:
+            try:
+                cached=verify_doc(load(db.DATA/'peer-state.json'))
+                if cached['id']==cfg['id']:
+                    with db.tx(True) as c:
+                        remember_approvals(c,cached)
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,Conflict):
+                pass  # The first verified snapshot will supply missing receipts.
         self.wake=threading.Event()
         self.cycle=threading.Lock()
         self.path=db.DATA/'sync-state.json'
@@ -564,6 +609,7 @@ class Sync:
         if not first and not self.issue:
             branches.close_requested(self)
         doc,files=packet(db,self.cfg,self.cache,covers=first)
+        references.send(db,remote,doc['notes'],self)
         for i,(meta,path) in enumerate(files):
             if self.cfg['paused']:
                 raise Conflict('Передача приостановлена.')
@@ -599,7 +645,7 @@ class Sync:
                 yield 0,remote.read(io.ROOT)
             return
         with self.db.tx() as c:
-            branched=bool(one(c,"SELECT 1 FROM streams WHERE json_extract(seed,'$.parallel') IS NULL"))
+            branched=bool(one(c,"SELECT 1 FROM streams WHERE json_extract(seed,'$.parallel') IS NULL AND json_extract(seed,'$.resumeOf') IS NULL"))
         if saved and (not branched or any(p.get('stream') for p in saved['parts'])):
             return
 
@@ -654,7 +700,7 @@ class Sync:
         rows=branches.exchange(self,remote,rows) or rows
         self.suggestions(remote,rows)
         ownership.send(self,remote)
-        send_pending(db,remote)
+        send_pending(db,remote,self)
 
     def media(self,version,lane):
         if not self.peer or lane=='poster':
@@ -664,6 +710,7 @@ class Sync:
         with self.media_locks[(version['id'],key)]:
             if path.exists():
                 return
+            require(not version.get('local_archive'),'Подключи диск с локальным архивом версий.')
             require(not self.cfg['paused'],'Копии на Mac пока нет. Включите синхронизацию.')
             db=self.db
             with db.tx() as c:

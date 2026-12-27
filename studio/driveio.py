@@ -140,6 +140,8 @@ def login():
 
 def check_key(name):
     fields = name.split('/')
+    if re.fullmatch(r'Видео/ref-[a-f0-9]{64}\.bin',name):
+        return fields
     require((name==ROOT or (len(fields)==2 and fields[0] in FOLDERS)) and
             re.fullmatch(r'[^/\\:\x00-\x1f]{1,190}\.(?:json|mp4)',fields[-1]) and
             not fields[-1].startswith('.') and len(fields[-1].encode())<250, 'Некорректное имя файла проекта.')

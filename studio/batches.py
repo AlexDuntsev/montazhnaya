@@ -8,6 +8,7 @@ import uuid
 
 import av
 import branches
+import json
 import ownership
 from reviewdb import Conflict, require, enc, now
 
@@ -53,12 +54,13 @@ def dispatch_received(ctx, body):
             require(type(x) is dict and type(x.get('id')) is int and x['id'] not in seen,
                     'Обновите список входящих правок.')
             seen.add(x['id'])
-            note = db.one(c,"""SELECT x.n,x.version,x.nonce,x.text,p.latest,p.approved
+            note = db.one(c,"""SELECT x.n,x.version,x.nonce,x.text,x.refs,p.latest,p.approved
                           FROM notes x JOIN parts p ON p.n=x.n
                           WHERE x.id=? AND x.state IN ('draft','received','delivered','sending')
                           AND x.author IS NOT NULL AND x.job IS NULL""",(x['id'],))
             require(note and not note['approved'] and note['latest']==x.get('latest') and
-                    note['version']==x.get('version') and note['nonce']==x.get('nonce') and note['text']==x.get('text'),
+                    note['version']==x.get('version') and note['nonce']==x.get('nonce') and note['text']==x.get('text')
+                    and json.loads(note['refs'])==x.get('refs',[]),
                     'Правка или версия изменилась. Откройте входящие заново.')
             n=note['n']
             if n not in tasks:

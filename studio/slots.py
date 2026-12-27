@@ -3,6 +3,7 @@ from collections import deque
 import threading,logging
 limit=3
 _busy=0
+SKIPPED=object()
 _queue=deque()
 _lock=threading.Lock()
 def start(target):
@@ -16,7 +17,8 @@ def start(target):
     logging.exception('Не удалось запустить рабочую сессию')
     continue
    if running:
-    _busy+=1;_queue.append(dispatcher)
+    if running is not SKIPPED:_busy+=1
+    _queue.append(dispatcher)
 def finished(dispatcher):
  global _busy
  with _lock:

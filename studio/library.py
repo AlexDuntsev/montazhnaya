@@ -64,6 +64,9 @@ class Context:
  def act(self,body):
   try:
    action=body.get('action')
+   if action in ('animate','restoreVersion','returnToWork'):
+    import revisions
+    return revisions.action(self,body)
    if action=='guide':return styleguide.save(self,body)
    if action=='assignment':
     require(self.team,'Подключите проект к Диску.')

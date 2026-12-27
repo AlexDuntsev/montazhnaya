@@ -1,10 +1,10 @@
 """Mac only. No account keys are stored here. Range requests enable normal seeking in WebKit."""
 from reviewdb import *
-import library,batches,plistlib
+import library,batches,plistlib,references,revisions
 import http.server,urllib.parse,socket,secrets,logging,mimetypes,threading,signal,traceback
 WEB=Path(__file__).parent/'web'
 PLIST=WEB.parent.parent.parent/'Info.plist' if WEB.parent.parent.name=='Resources' else WEB.parent/'Info.plist'
-VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.6'
+VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.7'
 PORT=int(os.environ.get('PITCH_PORT','48261'))
 HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
 TOKEN=secrets.token_urlsafe(27)
@@ -49,9 +49,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
  def do_POST(self):
   if not self.local() or not secrets.compare_digest(self.headers.get('X-Pitch-Request',''),TOKEN) or self.headers.get('Origin') not in ('http://'+self.headers.get('Host',''),None):return self.err(403,'Обновите страницу приложения.')
   path=urllib.parse.urlsplit(self.path).path
-  if path not in ('/api/action','/api/library') or self.headers.get_content_type()!='application/json':return self.err(404,'Адрес не найден')
   if not ACTIONS:return self.err(403,'Включён режим просмотра')
   try:
+   if path=='/api/reference' and self.headers.get_content_type()=='application/octet-stream':
+    name=urllib.parse.unquote(self.headers.get('X-Reference-Name',''))
+    length=int(self.headers.get('Content-Length','0'))
+    return self.send_data(references.upload(self.context().db,name,self.rfile,length))
+   if path not in ('/api/action','/api/library') or self.headers.get_content_type()!='application/json':return self.err(404,'Адрес не найден')
    length=int(self.headers.get('Content-Length','0'));require(0<length<524288,'Неверный размер сообщения')
    body=json.loads(self.rfile.read(length));require(isinstance(body,dict),'Неверный запрос')
    if path=='/api/library':result=library.action(body)
@@ -67,6 +71,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
   path=urllib.parse.urlsplit(self.path).path
   if not self.local():return self.err(403,'Этот адрес доступен только на этом Mac.')
   if path=='/health':return self.send_data({'app':'pitch-review','revision':3,'version':VERSION})
+  if path=='/animations.html':
+   return self.send_data((WEB/'animations.html').read_text().replace('__TOKEN__',TOKEN).encode(),'text/html; charset=utf-8')
+  effect=re.fullmatch(r'/motion/([a-z]+)(-thumb)?\.png',path)
+  if effect and effect[1] in revisions.EFFECTS:
+   file=WEB/path[1:]
+   if file.is_file():return self.send_data(file.read_bytes(),'image/png')
   if path in ('/','/index.html'):
    return self.send_data((WEB/'index.html').read_text().replace('__TOKEN__',TOKEN).replace('__APP_VERSION__',VERSION).encode(),'text/html; charset=utf-8')
   if path=='/api/library':
@@ -82,7 +92,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
    raw=enc(snap).encode();tag='"'+hashlib.sha256(raw).hexdigest()[:20]+'"'
    if self.headers.get('If-None-Match')==tag:return self.send_data(b'',status=304,extra=[('ETag',tag)])
    return self.send_data(raw,extra=[('ETag',tag)])
-  if path in ('/app.js','/projects.js','/team.js','/team.css','/app.css','/icon.svg','/icons.svg','/font.ttf'):
+  if path in ('/app.js','/projects.js','/team.js','/team.css','/references.js','/references.css','/revisions.js','/animations.js','/animations.css','/app.css','/icon.svg','/icons.svg','/font.ttf'):
    f=(WEB/'font.ttf' if (WEB/'font.ttf').exists()else ROOT/'graphics/episode/fonts/Title.ttf') if path=='/font.ttf'else WEB/path[1:]
    if f.is_file():return self.send_data(f.read_bytes(),mimetypes.guess_type(str(f))[0]or'application/octet-stream')
   guide=re.fullmatch(r'/media/guide/([0-9a-f]{64})',path)
@@ -97,6 +107,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
    item=load(receipt);f=Path(item['path'])
    if not f.is_file()or not f.resolve().is_relative_to((ctx.db.DESK/'Выпуск').resolve()):return self.err(404,'Видео не найдено')
    return self.stream(f,'film',f.name)
+  ref=re.fullmatch(r'/media/reference/([0-9a-f]{64})\.([a-z0-9]{2,5})',path)
+  if ref:
+   item=references.lookup(ctx.db,*ref.groups())
+   if not item:return self.err(404,'Референс не найден.')
+   try:f=references.materialize(ctx,item,verify=False)
+   except (Conflict,ctx.db.Conflict,OSError):return self.err(503,'Референс пока недоступен. Проверьте Диск.')
+   download=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('download')==['1']
+   return self.stream(f,'download' if download else 'reference',item['name'],references.MIMES[ref[2]])
   match=re.fullmatch(r'/media/([0-9]{1,9})/(film|raw|poster|download)',path)
   if match:
    vid,key=match.groups()
@@ -118,7 +136,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     if not f.is_file():return self.err(404,'Ролик перемещён')
     return self.stream(f,key,ctx.db.short(v['n'])+' — '+v['label']+'.mp4')
   return self.err(404,'Адрес не найден')
- def stream(self,f,key,name):
+ def stream(self,f,key,name,mime=None):
   length=f.stat().st_size;start=0;stop=length-1;code=200
   headers=[('Accept-Ranges','bytes'),('Cache-Control','private, max-age=3600')]
   rg=self.headers.get('Range','')
@@ -133,7 +151,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
    headers.append(('Content-Range',f'bytes {start}-{stop}/{length}'));code=206
   if key=='download':headers.append(('Content-Disposition',"attachment; filename*=UTF-8''"+urllib.parse.quote(name)))
   count=stop-start+1
-  self.begin(code,'image/jpeg'if key=='poster'else'video/mp4',count,headers)
+  self.begin(code,mime or ('image/jpeg'if key=='poster'else'video/mp4'),count,headers)
   if self.command=='HEAD':return
   with f.open('rb') as r:
    r.seek(start)

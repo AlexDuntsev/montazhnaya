@@ -103,16 +103,15 @@ function renderPart(){
  if(window.teamHeader)teamHeader();
  $('eyebrow').textContent=(n===0&&!data.generic?'Начало выпуска':n===17&&!data.generic?'Концовка выпуска':(data.generic?'Фрагмент ':'Презентация ')+number(n)+(team(n)?'  ·  '+team(n):''));
  $('title').textContent=part.title;
+ $('reviewAuthor').innerHTML=versionCredit(version);
  $('version').innerHTML=esc(version.label)+icon('chev');
  renderFork();
- $('history').innerHTML=part.versions.map(x=>'<button class="'+(x.id===version.id?'sel':'')+'" data-vid="'+x.id+'"><span>'+esc(x.label)+(x.by?' · '+esc(x.by):'')+(x.merged?' · слияние':'')+(x.id===part.latest?' · текущая':'')+'<small>'+tc(x.frames)+' · '+esc(prose(x.summary).slice(0,120))+'</small></span>'+(x.id===version.id?icon('check'):'')+'</button>').join('');
- $('history').onclick=e=>{let x=e.target.closest('button');if(x)openPart(n,+x.dataset.vid)};
+ historyActions();
  let ok=!!part.approved,busy=part.busy||part.jobs.length>0;
  $('accept').innerHTML=ok?icon('ok')+'Принято':icon('check')+'Утвердить';$('accept').classList.toggle('ok',ok);
  $('accept').hidden=isPeer();
  $('accept').disabled=blockedForReview(part)||!latest()||(ok&&busy)||(!ok&&(busy||!version.v||part.sent>0||part.drafts>0));
  $('accept').title=part.fork?'Сначала сравни и объедини версии':part.owner?.waiting?'Дождись передачи версии на Диск':blockedForReview(part)?'Освободи или перехвати часть перед утверждением':ok?(busy?'Публикую утверждённую версию':'Вернуть на доработку'):part.drafts?'Сначала отправь замечания':busy?'Фрагмент ещё в работе':!version.v?'Сначала подготовим версию':'Утвердить эту версию';
- $('oldver').hidden=latest();$('oldver').innerHTML='<button id="latest">Текущая версия · '+esc(lastV(part)?.label)+' '+icon('right')+'</button>';$('latest').onclick=()=>openPart(n);
  let info=part.jobs.find(j=>j.state==='running')?.detail||part.stage||part.error?.detail;
  $('info').innerHTML='<span class="chip">'+icon(ok?'ok':busy?'busy':'stack')+'</span><div><h3>'+(latest()?(ok?'Утверждено · '+esc(version.label):busy?'Сессия '+number(n)+' работает':part.error?'Нужна проверка':version.v?'Что изменилось':'Предварительный монтаж'):'История · '+esc(version.label))+'</h3><p>'+esc(prose((latest()&&info)||version.summary))+'</p></div>';
  let seq=sequence(),ix=seq.indexOf(n),prev=data.parts[seq[ix-1]],next=data.parts[seq[ix+1]];
@@ -209,11 +208,11 @@ $('full').onclick=async()=>{let el=$('theater');try{if(document.fullscreenElemen
 $('time').onclick=()=>{v.pause();modal('Перейти ко времени','<div class="msg"><p>Минуты, секунды и кадры. Один кадр — 1/30 секунды.</p><input id="go" aria-label="Время" value="'+tc(frame(),true)+'"><div class="row"><button class="primary" id="seekNow">Перейти</button></div></div>');$('go').select();$('seekNow').onclick=()=>{let m=$('go').value.trim().match(/^(\d+):([0-5]?\d)(?::([0-2]?\d))?$/);if(!m){$('go').select();return}jump(+m[1]*1800 + +m[2]*30 + +(m[3]||0));closeModal()};$('go').onkeydown=e=>{if(e.key==='Enter')$('seekNow').click()}};
 
 function draftKey(){return 'unsent-'+scope+'-'+version.id+'-'+lane}
-function saveDraft(){if(!version)return;let k=draftKey();if($('note').value||rangeOpen||end!==null)localStorage.setItem(k,JSON.stringify({anchor,end,rangeOpen,text:$('note').value}));else localStorage.removeItem(k)}
-function restoreDraft(){let d=JSON.parse(localStorage.getItem(draftKey())||'{}');anchor=d.anchor??null;end=d.end??null;rangeOpen=!!d.rangeOpen;$('note').value=d.text||'';syncForm()}
+function saveDraft(){if(!version)return;let k=draftKey();if($('note').value||rangeOpen||end!==null||draftRefs().length||refBusy())localStorage.setItem(k,JSON.stringify({anchor,end,rangeOpen,text:$('note').value}));else localStorage.removeItem(k)}
+function restoreDraft(){let d=JSON.parse(localStorage.getItem(draftKey())||'{}');anchor=d.anchor??null;end=d.end??null;rangeOpen=!!d.rangeOpen;$('note').value=d.text||'';renderDraftRefs();syncForm()}
 function syncForm(){
- let open=!part.approved;
- $('compose').hidden=!open;$('save').disabled=!open||!$('note').value.trim()||rangeOpen;
+ let open=!part.approved&&!version.archive;
+ $('compose').hidden=!open;$('save').disabled=!open||!$('note').value.trim()||rangeOpen||refBusy();
  $('pin').querySelector('b').textContent=tc(anchor??frame(),true)+(end!=null?' – '+tc(end-1,true):'');
  $('reset').style.visibility=anchor==null?'hidden':'visible';
  $('markrange').classList.toggle('on',rangeOpen||end!==null);
@@ -222,8 +221,8 @@ function syncForm(){
  $('range').hidden=anchor===null||end===null;
  if(anchor!==null&&end!==null){$('range').style.left=anchor/frames()*100+'%';$('range').style.width=(end-anchor)/frames()*100+'%'}
 }
-function setPoint(){if(part.approved)return;v.pause();anchor=frame();end=null;rangeOpen=false;syncForm();saveDraft()}
-function startRange(){if(part.approved)return;setTab(false);setPoint();rangeOpen=true;syncForm();saveDraft()}
+function setPoint(){if(part.approved||version.archive)return;v.pause();anchor=frame();end=null;rangeOpen=false;syncForm();saveDraft()}
+function startRange(){if(part.approved||version.archive)return;setTab(false);setPoint();rangeOpen=true;syncForm();saveDraft()}
 function endRange(){if(!rangeOpen)return;let a=frame();v.pause();end=Math.max(anchor,a)+1;anchor=Math.min(anchor,a);rangeOpen=false;syncForm();saveDraft();$('note').focus()}
 $('markrange').onclick=()=>{if(rangeOpen)endRange();else if(end!=null){end=null;syncForm();saveDraft()}else startRange()};
 $('pin').onclick=()=>{if(anchor!==null)jump(anchor);else setPoint();$('note').focus()};
@@ -232,10 +231,10 @@ $('note').onfocus=()=>{v.pause();if(anchor==null)setPoint()};
 $('note').oninput=()=>{if(anchor==null)setPoint();syncForm();saveDraft()};
 $('note').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$('save').disabled)$('save').click()}};
 $('save').onclick=async()=>{
- let text=$('note').value.trim();if(!text||rangeOpen||pending)return;
+ let text=$('note').value.trim();if(!text||rangeOpen||pending||refBusy()||version.archive)return;
  let k=draftKey(),a=anchor??frame(),nonce=crypto.randomUUID?.()||Date.now()+'-'+Math.random().toString(36).slice(2);
  $('save').disabled=true;
- await post('save',{lane,at:a,until:end,text,nonce},'Сохранено в правки · '+tc(a,true),()=>{localStorage.removeItem(k);if(k!==draftKey())return;$('note').value='';$('note').blur();anchor=end=null;rangeOpen=false;$('notes').scrollTop=0;syncForm()});syncForm()
+ await post('save',{lane,at:a,until:end,text,nonce,refs:draftRefs()},'Сохранено в правки · '+tc(a,true),()=>{localStorage.removeItem(k);localStorage.removeItem(k+'-refs');if(k!==draftKey())return;renderDraftRefs();$('note').value='';$('note').blur();anchor=end=null;rangeOpen=false;$('notes').scrollTop=0;syncForm()});syncForm()
 };
 function drawMarkers(){
  $('marks').innerHTML=part.notes.filter(z=>!z.whole&&z.version===version.id&&z.lane===lane&&(!hideDone||z.state!=='done')).map(z=>'<button title="'+esc(tc(z.at,true)+' · '+z.text)+'" data-to="'+z.at+'" class="'+z.state+'" style="left:'+(100*z.at/Math.max(1,frames()-1))+'%"></button>').join('');
@@ -248,12 +247,15 @@ function renderNotes(){
  $('doneToggle').textContent=hideDone?'Все замечания':'Скрыть учтённые';
  $('notes').innerHTML=notes.map(z=>{
  let label=part.versions.find(x=>x.id===z.version)?.label||'',done=part.versions.find(x=>x.id===z.resolved)?.label||'';
- return '<article class="note '+z.state+'" data-note="'+z.id+'"><div class="row"><button class="stamp '+z.lane+'" data-action="seek">'+(z.whole?icon('stack')+'Весь фрагмент':icon('play')+tc(z.at,true))+(z.until?'–'+tc(z.until-1,true):'')+'</button><small>'+esc(label)+'</small><div class="grow"></div>'+(z.state==='draft'?'<button class="icon" data-action="amend" title="Изменить">'+icon('write')+'</button><button class="icon" data-action="discard" title="Убрать">'+icon('close')+'</button>':'')+'</div><p>'+esc(z.text)+'</p><div class="meta">'+(z.author?'<b>'+esc(z.author)+'</b> · ':'')+'<span class="'+z.state+'">'+noteLabel(z,done)+'</span> · '+(z.lane==='raw'?'Исходник':'Монтаж')+(z.src!=null?' · '+tc(z.src,true):'')+'</div></article>'}).join('')||
- '<div class="empty">'+icon(part.approved?'ok':'chat')+'<h3>'+(part.approved?'Версия утверждена':count?'Все правки учтены':'Пока без замечаний')+'</h3><p>'+(part.approved?'Эта версия войдёт в выпуск. Предыдущие варианты доступны в истории.':'Нажми <kbd>C</kbd> во время просмотра, чтобы оставить комментарий к кадру.')+'</p></div>';
- const sent=part.notes.filter(z=>z.state==='sent').length,open=personalCount(part),j=part.jobs.find(x=>x.kind==='edit'&&x.state==='queued');
+ return '<article class="note '+z.state+'" data-note="'+z.id+'"><div class="row"><button class="stamp '+z.lane+'" data-action="seek">'+(z.whole?icon('stack')+'Весь фрагмент':icon('play')+tc(z.at,true))+(z.until?'–'+tc(z.until-1,true):'')+'</button><small>'+esc(label)+'</small><div class="grow"></div>'+(z.state==='draft'?'<button class="icon" data-action="amend" title="Изменить">'+icon('write')+'</button><button class="icon" data-action="discard" title="Убрать">'+icon('close')+'</button>':'')+'</div><p>'+esc(z.text)+'</p>'+noteDetails(z,done)+'</article>'}).join('')||
+ '<div class="empty">'+icon(part.approved&&latest()?'ok':'chat')+'<h3>'+((version.archive||part.approved)&&!latest()?'Просмотр '+esc(version.label):part.approved?'Версия утверждена':count?'Все правки учтены':'Пока без замечаний')+'</h3><p>'+(version.archive?'Эта версия хранится в локальном архиве. Восстанови её, чтобы добавить правки и отправить копию команде.':part.approved&&!latest()?'Сейчас утверждена '+esc(lastV(part)?.label)+'. Этот монтаж можно восстановить как новую версию.':part.approved?'Эта версия войдёт в выпуск. Если нужны изменения, верни часть в работу.':'Нажми <kbd>C</kbd> во время просмотра, чтобы оставить комментарий к кадру.')+'</p></div>';
+ const sent=part.notes.filter(z=>z.state==='sent').length,open=personalCount(part),j=part.jobs.find(x=>['edit','restore'].includes(x.kind)&&x.id&&x.state==='queued');
  let box='';
- if(isPeer()&&part.approved){
-  $('outbox').innerHTML='<p class="approved-info">'+icon('ok')+'Автор утвердил эту часть</p>';
+ if(version.archive&&!part.approved){
+  const lock=part.busy||part.jobs.some(j=>j.id)||part.fork||part.owner?.loading||part.owner?.pending;
+  $('outbox').innerHTML='<p>Локальный архив · '+esc(version.label)+'</p>'+
+   '<button class="send" id="restoreHere" '+(lock?'disabled':'')+'>'+icon('undo')+'Восстановить '+esc(version.label)+'</button>';
+  $('restoreHere').onclick=()=>restoreVersion(version.id);
   return
  }
  if(data.cloud&&!mine(part)&&!part.approved){
@@ -265,12 +267,12 @@ function renderNotes(){
   return
  }
  if(part.error){
-  const failed=part.error,canRetry=failed.kind==='edit'?!open&&!sent&&!part.approved:!!part.approved;
+  const failed=part.error,canRetry=failed.revision?false:failed.kind==='edit'?!open&&!sent&&!part.approved:!!part.approved;
   box+='<p class="failed">'+esc(prose(failed.detail))+'</p>'+(canRetry?'<button class="linkbtn" id="retry">Повторить</button>':'')
  }
  if(part.approved){
-  const outcome=part.jobs.some(x=>x.kind==='merge')?'Собираю весь выпуск':part.jobs.some(x=>x.kind==='release')?'Сохраняю чистовой файл':part.jobs.some(x=>x.kind==='publish')?'На Mac готово. Отправляю на Диск':part.uploaded===part.latest&&!data.generic?'Финал сохранён на Mac и Диске':part.error?.kind==='release'?'Утверждено для сборки':'Финал сохранён на Mac';
-  box+='<p class="approved-info">'+icon('ok')+outcome+'</p><button class="linkbtn" id="reopen">'+icon('undo')+'Вернуть на доработку</button>'
+  box+=returnActions();
+  if(part.jobs.some(x=>x.kind==='release'||x.kind==='publish'))box+='<p>Готовлю утверждённый файл…</p>';
  }else{
   const received=data.cloud?teamNotes(part).length:0;
   const quick=received&&ownSelection(part);
@@ -293,14 +295,17 @@ function renderNotes(){
  if($('submit'))$('submit').onclick=()=>send(false);
  if($('submitApprove'))$('submitApprove').onclick=()=>send(true);
  if($('reopen'))$('reopen').onclick=reopen;
- if($('cancelJob'))$('cancelJob').onclick=()=>post('cancel',{job:j.id},'Правки возвращены');
+ if($('rollback'))$('rollback').onclick=rollbackMenu;
+ if($('restoreHere'))$('restoreHere').onclick=()=>restoreVersion(version.id);
+ if($('cancelJob'))$('cancelJob').onclick=()=>post('cancel',{job:j.id},j.revision?'Задача отменена':'Правки возвращены');
  if($('retry'))$('retry').onclick=()=>post(part.error.kind==='edit'?'retryEdit':'retry',{},'Задача в очереди')
 }
 $('notes').onclick=e=>{
  let b=e.target.closest('button[data-action]');if(!b)return;let z=part.notes.find(q=>q.id===+b.closest('[data-note]').dataset.note);
  if(b.dataset.action==='seek')return openNote(z);
+ if(b.dataset.action==='ref')return showReference(z.refs[+b.dataset.ref]);
  if(b.dataset.action==='discard')return confirmAction('Снять замечание?','<p>'+esc(z.text)+'</p>','Снять',()=>post('discard',{version:z.version,id:z.id},'Замечание снято'));
- modal('Правка · '+tc(z.at,true),'<div class="msg"><textarea rows="5" maxlength="6000" id="amended">'+esc(z.text)+'</textarea><div class="row"><button class="primary" id="applyEdit">Сохранить</button></div></div>');$('amended').focus();$('applyEdit').onclick=()=>{let text=$('amended').value.trim();if(!text)return;closeModal();post('amend',{version:z.version,id:z.id,text},'Замечание обновлено')}
+ amendNote(z)
 };
 $('doneToggle').onclick=()=>{hideDone=!hideDone;renderNotes();drawMarkers()};
 function renderActivity(){
@@ -316,10 +321,11 @@ function send(approve){
  if($('note').value.trim()){toast('Сохрани набранный комментарий перед отправкой');return}
  if(!mine(part))return;
  let text='<p><b>'+number(n)+' · '+esc(part.title)+'</b></p><p>Твоих замечаний — '+personalCount(part)+'. Сессия '+esc(engineName(part))+' возьмёт их в работу, когда завершит текущий монтаж. Можно сразу смотреть другой фрагмент.</p>';
+ const files=part.notes.filter(z=>z.state==='draft'&&!z.author).reduce((a,z)=>a+(z.refs?.length||0),0);
+ if(files)text+='<p>Сессия получит референсы · '+files+'. '+(data.cloud?'После монтажа они появятся в общем проекте.':'')+'</p>';
  if(approve)text+='<p>После выполнения этих правок версия будет утверждена без повторного просмотра. Если появятся новые замечания или параллельная версия, монтаж останется на проверке.</p>';
  confirmAction(approve?'Исправить и утвердить?':'Запустить монтаж на этом Mac?',text,approve?'Исправить и утвердить':'Начать монтаж',()=>post('submit',{approve},'Замечания переданы в сессию '+number(n),()=>setTab(true)))
 }
-function reopen(){confirmAction('Вернуть на доработку?','<p>Предыдущий финал останется в истории. Для общей сборки понадобится новое утверждение.</p>','Вернуть',()=>post('reopen',{},'Фрагмент открыт для правок',()=>setTab(false)))}
 $('accept').onclick=async()=>{
  if(pending)return;
  if(part.approved)return reopen();
@@ -335,8 +341,9 @@ function overview(active){
 }
 $('workers').onclick=()=>overview(true);$('progress').onclick=()=>overview(false);
 $('keys').onclick=()=>modal('Горячие клавиши','<div class="msg">'+[['Создать проект','⌘','N'],['Открыть проект','⌘','O'],['Воспроизвести или остановить','Пробел'],['На один кадр','←','→'],['На пять секунд','Shift','← / →'],['Комментарий к кадру','C'],['Начало и конец отрезка','I','O'],['Перейти к тому же моменту','R'],['Развернуть слайд в исходнике','S'],['Развернуть сетку Zoom','Z'],['Звук','M'],['Весь экран','F'],['Сохранить правку','Enter'],['Новая строка','Shift','Enter']].map(([t,...k])=>'<div class="keyrow"><span>'+t+'</span>'+k.map(x=>'<kbd>'+x+'</kbd>').join('')+'</div>').join('')+'</div>');
-function comment(){if(!version)return;if(part.approved){toast('Утверждено. Чтобы добавить правки, верни фрагмент в работу.');return}if(document.fullscreenElement)document.exitFullscreen();setTab(false);if(!$('note').value&&!rangeOpen)setPoint();$('note').focus()}
+function comment(){if(!version)return;if(version.archive){toast('Для правок сначала восстанови архивную версию.');return}if(part.approved){toast('Утверждено. Чтобы добавить правки, верни фрагмент в работу.');return}if(document.fullscreenElement)document.exitFullscreen();setTab(false);if(!$('note').value&&!rangeOpen)setPoint();$('note').focus()}
 document.addEventListener('keydown',e=>{
+ if($('refPreview').open)return;
  if(e.key==='Escape'){if(!$('dialog').open&&$('viewport').dataset.view){focusPicture();e.preventDefault();return}menus();$('mask').click();return}
  if(e.ctrlKey||e.altKey||e.metaKey||!version||$('dialog').open||e.target.matches('input:not([type=range]),textarea,select'))return;
  const k=e.code,keys={Space:toggle,KeyC:comment,KeyI:startRange,KeyO:endRange,KeyM:()=>$('mute').click(),KeyF:()=>$('full').click(),KeyR:()=>$('link').click(),KeyS:()=>focusPicture('slide'),KeyZ:()=>focusPicture('grid'),ArrowLeft:()=>jump(frame()-(e.shiftKey?150:1)),ArrowRight:()=>jump(frame()+(e.shiftKey?150:1)),Slash:()=>$('keys').click()};

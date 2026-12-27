@@ -300,3 +300,88 @@ test('one click runs only this Mac’s delivered notes on the displayed version'
  get('outbox').innerHTML=w.observerActions(w.part);
  assert.doesNotMatch(get('startHere').textContent,/запустить/i);
 });
+
+test('peer can preview an archived film without changing approval and restore just that version',async t=>{
+ const {w,get,dom}=editor(true); t.after(()=>dom.window.close());
+ const current={id:31,v:3,label:'v03',stamp:1234,frames:2400,by:'Монтажёр'};
+ const old={id:9,v:1,label:'v01',stamp:1111,frames:1800,archive:1};
+ Object.assign(w.part,{latest:31,approved:31,versions:[current,old]});
+ const posted=[];
+ let confirm;
+ Object.assign(w,{version:current,menus(){},setTab(){},prose:x=>x||'',lastV:p=>p.versions.find(x=>x.id===p.latest),
+  latest:()=>w.version.id===w.part.latest,route:x=>x,assignmentTarget:()=>({n:0,version:31,epoch:1}),
+  openPart(n,vid){assert.equal(n,0);w.version=vid===old.id?old:current},
+  confirmAction(title,text,label,callback){confirm={title,text,label,callback}},
+  post:async(a,body)=>{posted.push([a,body]);return true}
+ });
+ w.eval(fs.readFileSync('studio/web/revisions.js','utf8')+'\nObject.assign(window,{historyActions,returnActions,reopen,restoreVersion});');
+ w.historyActions();
+ get('outbox').innerHTML=w.returnActions();
+ assert.equal(get('reopen').textContent,'Вернуть в работу');
+ assert.ok(get('rollback'));
+ assert.match(get('history').textContent,/v01 · локальный архив/);
+ assert.equal(get('history').querySelectorAll('[data-restore]').length,1);
+ get('history').querySelector('[data-vid="9"]').click();
+ w.historyActions();
+ get('outbox').innerHTML=w.returnActions();
+ assert.equal(get('restoreHere').textContent,'Восстановить v01');
+ assert.equal(posted.length,0);
+ get('history').querySelector('[data-restore="9"]').click();
+ assert.match(confirm.text,/Утверждение снимется, когда новая копия будет готова/);
+ assert.equal(posted.length,0);
+ await confirm.callback();
+ assert.equal(posted.length,1);
+ assert.equal(posted[0][0],'restoreVersion');
+ assert.equal(posted[0][1].source,9);
+ assert.equal(posted[0][1].approved,31);
+ assert.equal(posted[0][1].version,31);
+ w.part.jobs=[{id:7,revision:'restoreVersion',state:'running'}];
+ w.historyActions();
+ assert.ok(get('history').querySelector('[data-restore="9"]').disabled);
+ assert.doesNotMatch(w.returnActions(),/id="reopen"/);
+});
+
+test('comments show date, edit time and attachment, version credit never guesses the sender',t=>{
+ const {w,get,dom}=editor(true);t.after(()=>dom.window.close());
+ w.noteLabel=()=>'';w.data.cloud.name='Автор комментария';
+ w.eval(fs.readFileSync('studio/web/references.js','utf8')+'\nObject.assign(window,{versionCredit,noteDetails,dateTag});');
+ const d=Date.UTC(2026,1,18,14,30);
+ const host=get('reviewAuthor');
+ host.innerHTML=w.versionCredit({v:2,by:'Редактор',stamp:d});
+ assert.match(host.textContent,/На проверку · Редактор/);
+ assert.equal(host.querySelector('time').dateTime,new Date(d).toISOString());
+ host.innerHTML=w.versionCredit({v:2,stamp:0,localEdit:true});
+ assert.equal(host.textContent,'Автор не указан');
+ assert.match(w.versionCredit({v:1,archive:true}),/Локальный архив/);
+ host.innerHTML=w.noteDetails({stamp:d,edited:d+2000,state:'received',refs:[{name:'Пример.jpg',size:1500}]});
+ assert.match(host.textContent,/Автор комментария/);
+ assert.match(host.textContent,/Пример.jpg/);
+ assert.match(host.querySelector('time').title,/Создано .*Изменено/);
+ assert.equal(host.querySelector('time').dateTime,new Date(d+2000).toISOString());
+});
+
+test('motion preview matches frame index, preserves active time input, stops insert on a newer version',t=>{
+ const dom=new JSDOM(fs.readFileSync('studio/web/animations.html','utf8'),{
+  url:'http://localhost/animations.html?n=0&version=6&frame=20&length=21',runScripts:'outside-only'});
+ t.after(()=>dom.window.close());
+ const w=dom.window,get=id=>w.document.getElementById(id);
+ const seen=[];
+ w.matchMedia=()=>({matches:true});
+ get('sprite').getContext=()=>({clearRect(){},drawImage:(img,x,y)=>seen.push(x/360+8*y/360)});
+ w.eval(fs.readFileSync('studio/web/animations.js','utf8').replace(/\ninit\(\);\s*$/,'')+
+  '\npart={latest:6,jobs:[]};version={v:2,frames:90,id:6};ready=true;canPlay=true;'+
+  'Object.assign(window,{defaults,displayCatalog,draw,spec,part,controls,position})');
+ w.displayCatalog();
+ assert.equal(get('library').querySelectorAll('button').length,10);
+ w.defaults();
+ assert.equal(w.spec().frames,21);
+ for(let i=19;i<=41;i++)w.draw(i);
+ assert.deepEqual(seen,Array.from({length:21},(_,i)=>Math.floor(48*i/21)));
+ w.position(1803,-24);assert.equal(w.spec().x,1500);assert.equal(w.spec().y,0);
+ get('start').focus();get('start').value='00:01:';w.controls();
+ assert.equal(get('start').value,'00:01:');
+ assert.equal(get('insert').disabled,false);
+ w.part.latest=7;w.controls();
+ assert.equal(get('insert').disabled,true);
+ assert.match(get('status').textContent,/предыдущая версия/);
+});

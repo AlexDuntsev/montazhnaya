@@ -12,6 +12,10 @@ import driveio as io
 from reviewdb import enc, one, select, require, now
 
 
+class Busy(Exception):
+    """Keep the incoming announcement on Drive for the next sync cycle."""
+
+
 def active(s):
     return bool(s and json.loads(s['seed']).get('parallel'))
 
@@ -60,14 +64,15 @@ def start(db,c,cfg,n,base,*,published_seed=None):
 
 def append(c,n,root,vid,edition):
     """Import an old publisher's cut as a sibling of concurrent editor cuts."""
-    v=one(c,'SELECT sha,stamp FROM versions WHERE id=? AND n=?',(vid,n))
+    v=one(c,'SELECT sha,stamp,submitted_by FROM versions WHERE id=? AND n=?',(vid,n))
     idx=identity(root,n,v['sha'],edition)
     if branches.node(c,idx):
         return
     parent=one(c,"""SELECT * FROM nodes WHERE root=? AND kind IN ('base','published')
                     ORDER BY edition DESC LIMIT 1""",(root,))
     require(parent and edition>parent['edition'],'Версии автора с одним номером отличаются.')
-    branches.add_node(c,dict(id=idx,root=root,n=n,parents=[parent['id']],user='Автор',device='',
+    branches.add_node(c,dict(id=idx,root=root,n=n,parents=[parent['id']],
+                             user=v['submitted_by'] or 'Автор не указан',device='',
                              kind='published',edition=edition,stamp=v['stamp']),vid)
 
 
@@ -97,6 +102,8 @@ def snapshot(db,c,pub,s):
     else:
         vid=branches.store_video(db,c,n,v,None,{})
         append(c,n,s['root'],vid,v['v'])
+    if v.get('by'):
+        c.execute('UPDATE versions SET submitted_by=COALESCE(submitted_by,?) WHERE id=?',(co.author(v['by']),vid))
     p=db.get(c,n)
     if pub['accepted'] is True:
         c.execute('UPDATE parts SET latest=?,approved=?,touched=? WHERE n=?',(vid,vid,now(),n))
@@ -116,9 +123,13 @@ def params(s):
 
 def receive(sync,c,msg):
     """An announcement can only refer to media already in this project's library."""
-    if msg['kind'] not in branches.MOVES:
+    if msg['kind'] in branches.MOVES:
+        targets=msg['targets']
+    elif msg['kind']=='cut' and msg.get('base') and msg['ticket']==msg['root']:
+        targets=[msg]
+    else:
         return
-    for target in msg['targets']:
+    for target in targets:
         base=target.get('base')
         if not base:
             continue
@@ -126,15 +137,20 @@ def receive(sync,c,msg):
         existing=branches.stream(c,n)
         if existing and existing['root']==target['root']:
             continue
-        if sync.db.get(c,n)['approved']:
+        p=sync.db.get(c,n)
+        if p['approved']:
             continue
         if existing:
             # Upgrade from a linear publisher with an unused auto-created seed.
             # A real stream with any editing history always wins.
-            if sync.peer or active(existing) or branches.playing(c,n) or one(c,
+            if sync.peer or active(existing) or one(c,
                     "SELECT 1 FROM nodes WHERE root=? AND kind!='base'",(existing['root'],)) or one(c,
                     "SELECT 1 FROM journal WHERE instr(body,?)>0",(existing['root'],)):
                 continue
         require(target['root']==identity(sync.cfg['id'],n,base['sha'],base['edition']),
                 'Проверьте базовую версию ветки.')
+        if p['busy'] or branches.playing(c,n) or one(c,"SELECT 1 FROM seats WHERE n=? AND pending!=''",(n,)):
+            # A pre-journal render has no pinned worktree. Let it register
+            # against the original grant before replaying the new roster.
+            raise Busy()
         start(sync.db,c,sync.cfg,n,base)

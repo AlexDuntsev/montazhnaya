@@ -219,7 +219,7 @@ def assisted(db,worker,j,folder,tracks,refs,spec,reason):
         db.clone(Path(v['path']),folder/(lane+'.mp4'))
         ref=refs[lane]
         data['sources'][lane]=dict(frames=v['frames'],summary=v['summary'],source=v['source'],
-             author=ref['author'],version=v['label'],
+             author=v.get('submitted_by') or ref['author'],version=v['label'],
              spans=json.loads(v['spans'] or '[]'),plan=json.loads(ref['plan'] or 'null'),
              parent_is_base=json.loads(ref['parents'])==[refs['film']['id']])
     raw=tracks['film']

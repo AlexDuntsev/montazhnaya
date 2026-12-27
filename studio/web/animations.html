@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="local-token" content="__TOKEN__">
+<title>Анимации · Монтажная</title>
+<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/animations.css">
+<script defer src="/animations.js"></script>
+</head><body>
+<aside>
+ <header><svg class="symbol" viewBox="0 0 24 24"><path d="M10 3c.4 6 2 7.6 8 8-6 .4-7.6 2-8 8-.4-6-2-7.6-8-8 6-.4 7.6-2 8-8ZM19 1v6m-3-3h6M18 16v6m-3-3h6"/></svg><h1>Анимации</h1><span id="count"></span></header>
+ <nav id="categories" aria-label="Категории"><button aria-pressed="true" data-group="all">Все</button><button data-group="accent" aria-pressed="false">Акценты</button><button data-group="reaction" aria-pressed="false">Реакции</button></nav>
+ <div id="library" aria-label="Библиотека анимаций"></div>
+</aside>
+<main>
+ <header><div class="title"><h2 id="part">Предпросмотр</h2><span id="edition"></span></div>
+  <button id="restart" title="Сбросить размер, позицию и время"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.5 7M3 5v6h6"/></svg>Сбросить</button>
+ </header>
+ <section class="view">
+  <div id="stage">
+   <video id="film" playsinline muted preload="auto"></video>
+   <div id="layer" tabindex="0" role="group" aria-roledescription="Анимация" aria-label="Положение анимации. Перетащи или двигай стрелками"><canvas id="sprite" width="360" height="360"></canvas></div>
+  </div>
+  <span id="loading" role="status">Открываю монтаж…</span>
+ </section>
+ <div class="controls">
+  <div class="transport">
+   <button id="play" title="Повторять выбранный отрезок · Пробел" aria-label="Воспроизвести"><svg viewBox="0 0 24 24"><path d="M6 4v16l13-8Z"/></svg></button>
+   <output id="time" for="seek">00:00:00</output>
+   <div class="timeline">
+    <i id="range"></i><div id="cursor"></div>
+    <input id="seek" type="range" min="0" max="1" value="0" step="1" aria-label="Кадр монтажа">
+   </div>
+   <span id="total"></span>
+   <button class="repeat" id="loop" aria-label="Повторять отрезок" aria-pressed="true" title="Повторять отрезок"><svg viewBox="0 0 24 24"><path d="M16 3l4 4-4 4M20 7H8a5 5 0 0 0-5 5m5 9-4-4 4-4m-4 4h12a5 5 0 0 0 5-5"/></svg></button>
+  </div>
+  <div class="settings">
+   <div class="start">
+    <label for="start">Начало</label>
+    <div><button id="earlier" title="На кадр раньше" aria-label="На кадр раньше">−</button>
+    <input id="start" type="text" spellcheck="false" aria-label="Начало, минуты секунды кадры">
+    <button id="later" title="На кадр позже" aria-label="На кадр позже">+</button></div>
+    <button id="place" title="Начать анимацию с кадра на шкале">С текущего кадра</button>
+   </div>
+   <div class="adjust">
+    <label for="duration">Длительность <output id="seconds" for="duration"></output></label>
+    <input type="range" min="6" max="180" step="1" id="duration" value="48">
+    <label for="size">Размер <output id="pixels" for="size"></output></label>
+    <input type="range" min="90" max="960" step="2" id="size" value="420">
+   </div>
+   <div class="position"><span>Положение</span><div id="align" aria-label="Выровнять в кадре"></div></div>
+  </div>
+ </div>
+ <footer>
+  <div><strong id="selection">Обводка</strong><p id="status" role="status" aria-live="polite"></p></div>
+  <button id="insert" disabled>Вставить в монтаж</button>
+ </footer>
+</main>
+</body></html>

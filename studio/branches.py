@@ -3,7 +3,7 @@
 Every Mac appends immutable operations to the existing project folder. Seats
 use observed membership tickets, cuts use explicit parents. Neither the order
 in which Drive returns files nor a device's clock decides whose film survives.
-The publishing Mac alone opens/closes an edition in the project snapshot.
+The publisher closes an edition. A participant can explicitly reopen its exact revision.
 """
 import collections
 from contextlib import nullcontext
@@ -14,10 +14,11 @@ import uuid
 
 import driveio as io
 import parallel
+import references
 from reviewdb import Conflict, require, enc, now, one, select, atomic_json, tc
 
 KEY = re.compile('[0-9a-f]{32}')
-ENTRY = re.compile(r'(?:branch|parallel)-([0-9a-f]{32})-([0-9a-f]{64})\.json')
+ENTRY = re.compile(r'(?:branch|parallel|rework)-([0-9a-f]{32})-([0-9a-f]{64})\.json')
 MOVES = ('claim','join','takeover','release')
 NODE = ('cut','merge','pick')
 
@@ -58,6 +59,10 @@ def install(db, cfg):
         if 'guide' not in {row[1] for row in c.execute('PRAGMA table_info(activity)')}:
             c.execute('ALTER TABLE activity ADD COLUMN guide TEXT')
         c.execute("INSERT OR REPLACE INTO preferences VALUES('actor',?)",(cfg['name'],))
+        c.execute("""UPDATE versions SET submitted_by=(SELECT author FROM nodes
+                     WHERE vid=versions.id AND n=versions.n AND kind IN ('cut','merge')
+                     ORDER BY stamp,id LIMIT 1) WHERE submitted_by IS NULL
+                     AND EXISTS (SELECT 1 FROM nodes WHERE vid=versions.id AND kind IN ('cut','merge'))""")
         c.execute('INSERT OR IGNORE INTO editions SELECT root,n,seed FROM streams')
         for n in db.sequence():
             c.execute('INSERT OR IGNORE INTO team_ui(n) VALUES(?)',(n,))
@@ -96,6 +101,8 @@ def reset(c,n,seed=None):
         prior=one(c,'SELECT edition FROM nodes WHERE vid=? ORDER BY edition DESC LIMIT 1',(v['id'],))
         seed=dict(root=token(),owner=seat['holder'],name=seat['who'],epoch=seat['epoch'],
                   sha=v['sha'],edition=prior['edition'] if prior else v['v'],closed=bool(p['approved']))
+        if migrating and p['approved']:
+            seed['legacyApproval']=True
     root=key(seed['root'])
     require(seed['sha']==v['sha'] and seed['closed'] is bool(p['approved']),'Изменилась основа фрагмента.')
     co.valid_int(seed['epoch'],10**10)
@@ -225,6 +232,8 @@ def change(ctx,body,*,transaction=None):
                             'Дождитесь передачи обложки или монтажа.')
             targets.append(dict(n=n,root=s['root'],epoch=seat['epoch'],roster=stamp,head=s['current'],ticket=mine,
                                 **parallel.params(s)))
+            if mode=='claim' and not seat['epoch'] and json.loads(s['seed']).get('resumeOf'):
+                targets[-1]['resumeOf']=json.loads(s['seed'])['resumeOf']
         if mode=='takeover':
             # Use an ordinary additive grant first. The user can submit work
             # offline. If the roster has moved, only the exclusion is rejected.
@@ -268,6 +277,8 @@ def apply_seats(db,c):
     selected tip with a lightweight checkpoint, so even a late, previously
     started edit can be offered for merge but cannot replace the new cut.
     """
+    import revisions
+    revisions.receive(db,c)
     rows={s['root']:s for s in select(c,'SELECT * FROM streams')}
     editions={s['root']:s for s in select(c,'SELECT * FROM editions')}
     seeds={k:json.loads(s['seed']) for k,s in editions.items()}
@@ -398,17 +409,21 @@ def capture(db,c,j,vid,plan,slides,direct=False):
     spec=json.loads(w['spec'])
     parents=spec.get('parents',[w['parent']])
     op=operation(c,'merge' if spec else 'cut',n=n,root=w['root'],ticket=w['ticket'],parents=parents)
+    if j.get('submitter'):
+        op['user']=j['submitter']
     v=db.version(c,n,vid)
     depth=1+max(node(c,k)['edition'] for k in parents)
     require(depth<=999999,'Лимит версий фрагмента.')
     op['edition']=depth
+    if s and s['root']==w['root'] and w['ticket']==s['root'] and parallel.active(s):
+        op.update(parallel.params(s))
     op['slides']=bool(slides)
     op['plan']=None if direct else plan
     op['stamp']=v['stamp']
     op['method']=spec.get('method','')
-    op['notes']=select(c,"""SELECT x.at,x.until,x.lane,x.text,x.nonce,x.whole,x.author,v.sha
+    op['notes']=select(c,"""SELECT x.at,x.until,x.lane,x.text,x.nonce,x.whole,x.author,x.stamp,x.edited,x.refs,v.sha
                     FROM notes x JOIN versions v ON v.id=x.version WHERE x.job=?""",(j['id'],))
-    for row in op['notes']:
+    for row in references.unpack(op['notes']):
         row['author']=row['author'] or op['user']
     label=f'v{depth:02}'
     c.execute('UPDATE versions SET label=? WHERE id=?',(label,vid))
@@ -436,6 +451,11 @@ def add_node(c,op,vid):
     c.execute('INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?,?,?,?)',
               (op['id'],op['root'],op['n'],vid,enc(op['parents']),op['user'],op['device'],op['kind'],
                enc(op.get('plan')) if op.get('plan') else None,op['edition'],op['stamp']))
+    if op['kind'] in ('cut','merge'):
+        # The publisher will need this credit in future snapshots even after
+        # the stream is closed or a different editor takes the seat.
+        c.execute('UPDATE versions SET submitted_by=COALESCE(submitted_by,?) WHERE id=? AND n=?',
+                  (op['user'],vid,op['n']))
 
 
 def ancestors(nodes,tip):
@@ -537,6 +557,9 @@ def check_op(msg,cfg,count):
             require(n not in seen and co.HEX.fullmatch(t['roster']),'Проверьте назначение.')
             if t['ticket'] is not None:
                 key(t['ticket'])
+            if 'resumeOf' in t:
+                key(t['resumeOf'])
+                require(msg['kind']=='claim' and len(items)==1,'Проверьте возврат версии.')
             seen.add(n)
         return
     require(msg['kind'] in NODE,'Неизвестная операция с версией.')
@@ -559,11 +582,13 @@ def describe(sync,remote,msg):
     import collaboration as co
     db=sync.db
     n=msg['n']
+    references.send(db,remote,msg['notes'],sync)
     with db.tx() as c:
         v=db.version(c,n,node(c,msg['id'])['vid'])
     index=db.sequence().index(n)+int(db.BOARD.get('teamGeneric',True) if db.GENERIC else False)
     info={k:v[k] for k in ('label','first','frames','source','raw_start','raw_frames','stamp','summary')}
     info.update(v=msg['edition'],spans=json.loads(v['spans'] or '[]'),slides=msg['slides'])
+    info['by']=co.author(msg['user'])
     for lane in ('film','raw'):
         if lane=='raw' and not v['raw_frames']:
             continue
@@ -628,12 +653,14 @@ def read_journal(sync,remote,listing,cached):
             require(msg['id']==m[1],'Несовпадение имени ветки.')
             check_op(msg,sync.cfg,len(db.sequence()))
             with db.tx(True) as c:
-                if name.startswith('parallel-'):
+                if name.startswith(('parallel-','rework-')):
                     parallel.receive(sync,c,msg)
                 put(c,msg,'seen',m[2])
                 if msg['kind']=='activity':
                     mark_activity(c,msg)
             cached[m[1]]=m[2]
+        except parallel.Busy:
+            continue
         except io.TransferError:
             raise
         except (ValueError,TypeError,KeyError,IndexError,Conflict,db.Conflict):
@@ -684,7 +711,10 @@ def exchange(sync,remote,listing):
         with db.tx() as c:
             compat=(any('base' in t for t in msg['targets']) if row['kind'] in MOVES else
                     parallel.active(one(c,'SELECT seed FROM editions WHERE root=?',(msg['root'],))))
-        prefix='parallel-' if compat else 'branch-'
+            roots=([t['root'] for t in msg['targets']] if row['kind'] in MOVES else [msg['root']])
+            reopened=any(one(c,"SELECT 1 FROM editions WHERE root=? AND json_extract(seed,'$.resumeOf') IS NOT NULL",
+                             (root,)) for root in roots)
+        prefix='rework-' if reopened else 'parallel-' if compat else 'branch-'
         joining=row['kind'] in ('claim','join') and msg.get('instant') is True
         if row['kind'] in MOVES and not joining and not any(name.startswith(prefix+row['id']+'-') for name in listing):
             with db.tx(True) as c:
@@ -781,8 +811,9 @@ def notes_in(db,c,msg,vid):
             continue
         c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
                    VALUES(?,?,?,?,?,?,?,?,?,?,'done',?,?)""",
-                  (n,v['id'],lane,at,end,db.source_for(v,lane,at,c),text,now(),nonce,co.author(row['author']),
+                  (n,v['id'],lane,at,end,db.source_for(v,lane,at,c),text,co.valid_int(row.get('stamp',0),10**16),nonce,co.author(row['author']),
                    vid,int(row.get('whole')==1)))
+        references.import_fields(c,row,nonce,v['id'])
 
 
 def store_video(db,c,n,v,folder,msg):
@@ -1058,7 +1089,9 @@ def describe_part(c,n,part,device):
     part['owner'].update(mine=own,held=bool(group),name=', '.join(p['name'] for p in group),
                          legacy=parallel.active(s),
                          people=[x['name'] for x in group],roster=same_seats(group),root=s['root'],
-                         head=s['current'],waiting=outstanding(c,n),
+                         head=s['current'],waiting=outstanding(c,n) or bool(one(c,
+                            "SELECT 1 FROM requests WHERE kind='cut' AND state IN ('new','sent') "
+                            "AND json_extract(body,'$.base.n')=?",(n,))),
                          loading=bool(one(c,'SELECT 1 FROM team_ui WHERE n=? AND pending=1',(n,))))
     live=[]
     for person in group:
@@ -1092,7 +1125,8 @@ def describe_part(c,n,part,device):
         x=nodes[k]
         vid=x['vid']
         v=versions[vid]
-        return dict(id=k,vid=vid,by=x['author'] or 'Общая версия',label=v['label'],kind=x['kind'],
+        credit=(v.get('by') or 'Автор не указан') if x['kind']=='published' else (x['author'] or 'Общая версия')
+        return dict(id=k,vid=vid,by=credit,label=v['label'],kind=x['kind'],
                     frames=v['frames'],summary=v['summary'][:440],stamp=x['stamp'],selected=k==s['current'],
                     **changes(x,nodes,versions))
     ordered=sorted(heads,key=lambda k:(k!=s['current'],k))

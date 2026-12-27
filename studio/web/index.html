@@ -3,7 +3,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#111214"><meta name="local-token" content="__TOKEN__">
 <title>Монтажная</title>
-<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script><link rel="stylesheet" href="/team.css"><script defer src="/team.js"></script><script defer src="/projects.js"></script>
+<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script><link rel="stylesheet" href="/team.css"><link rel="stylesheet" href="/references.css"><script defer src="/references.js"></script><script defer src="/revisions.js"></script><script defer src="/team.js"></script><script defer src="/projects.js"></script>
 </head><body>
 <header>
  <div class="brand"><img alt="" src="/icon.svg" width="33" height="33"><strong>Монтажная</strong></div>
@@ -37,7 +37,7 @@
  <main>
   <div class="heading">
    <button id="menu" class="icon" aria-label="Фрагменты"><i data-i="menu"></i></button>
-   <div class="titles"><span id="eyebrow"></span><h1 id="title"></h1></div>
+   <div class="titles"><span id="eyebrow"></span><h1 id="title"></h1><div id="reviewAuthor"></div></div>
    <div class="grow"></div>
    <button id="partOwner" class="secondary" hidden>Взять в работу</button>
    <div class="versions"><button id="version"></button><div id="history" class="popup" hidden></div></div>
@@ -74,6 +74,7 @@
     </div>
     <button id="link" class="subtle" title="Сопоставить время · R"><i data-i="swap"></i><span></span></button>
     <div class="grow"></div>
+    <button id="animations" class="subtle" title="Библиотека анимаций · предпросмотр на текущем кадре"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M10 3c.4 6 2 7.6 8 8-6 .4-7.6 2-8 8-.4-6-2-7.6-8-8 6-.4 7.6-2 8-8ZM19 1v6m-3-3h6M18 16v6m-3-3h6"/></svg>Анимации</button>
     <a id="download" title="Сохранить отдельный MP4" class="icon" download><i data-i="download"></i></a>
    </section>
    <div id="mapping" hidden></div>
@@ -89,7 +90,8 @@
     <div class="composebox">
      <div class="row"><button id="pin" title="Время комментария"><i data-i="clock"></i><b></b></button><span id="lane"></span><div class="grow"></div><button id="markrange" title="Задать отрезок · I / O"><i data-i="inout"></i><span>Отрезок</span></button></div>
      <textarea id="note" rows="3" placeholder="Что поправить в этом месте?" maxlength="6000"></textarea>
-     <div class="row"><button id="reset" class="plain" title="Вернуться к текущему кадру">Сбросить</button><div class="grow"></div><button id="save" disabled>Сохранить <i data-i="enter"></i></button></div>
+     <div id="attached" class="attached" aria-live="polite"></div>
+     <div class="row"><button id="attach" class="plain attach" title="Прикрепить референсы · можно перетащить файл или вставить скриншот" aria-label="Прикрепить референсы"></button><button id="reset" class="plain" title="Вернуться к текущему кадру">Сбросить</button><div class="grow"></div><button id="save" disabled>Сохранить <i data-i="enter"></i></button></div>
     </div>
     <div id="inouthint" hidden></div>
    </div>
@@ -102,5 +104,6 @@
 </div>
 <div id="mask" hidden></div>
 <dialog id="dialog"><div id="dialogbody"></div></dialog>
+<dialog id="refPreview" aria-label="Просмотр референса"></dialog>
 <div id="toast" hidden role="status"></div>
 </body></html>

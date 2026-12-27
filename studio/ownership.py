@@ -10,6 +10,7 @@ import uuid
 import batches
 import driveio as io
 import providers
+import references
 from reviewdb import Conflict, require, now, enc, load, atomic_json, one, select
 
 UUID=re.compile('[0-9a-f]{32}')
@@ -40,6 +41,14 @@ def install(db, cfg):
                      (SELECT id FROM requests WHERE kind='claim' AND state IN ('new','sent'))""")
         c.execute("""UPDATE requests SET state='superseded'
                      WHERE kind='claim' AND state IN ('new','sent')""")
+        # A local cut receipt identifies the actual editor even after a transfer.
+        # Do not infer the sender from the current occupant or the note author.
+        c.execute("""UPDATE versions SET submitted_by=(SELECT json_extract(r.body,'$.user')
+                     FROM requests r WHERE r.kind='cut' AND r.ref='v-'||versions.id
+                     AND json_extract(r.body,'$.version.film.sha')=versions.sha
+                     AND json_extract(r.body,'$.base.n')=versions.n)
+                     WHERE submitted_by IS NULL AND EXISTS (SELECT 1 FROM requests r
+                     WHERE r.kind='cut' AND r.ref='v-'||versions.id)""")
 
     branches.install(db,cfg)
 
@@ -250,22 +259,45 @@ def local_cuts(sync,remote):
         versions=select(c,"""SELECT h.base,h.vid,h.plan,j.id AS task FROM handovers h
                     JOIN jobs j ON j.output=h.vid AND j.kind='edit' AND j.state='done'
                     WHERE NOT EXISTS (SELECT id FROM requests WHERE ref='v-'||h.vid)
-                      AND NOT EXISTS (SELECT 1 FROM nodes WHERE vid=h.vid) ORDER BY h.vid""")
+                      AND NOT EXISTS (SELECT 1 FROM nodes WHERE vid=h.vid AND kind IN ('cut','merge'))
+                    ORDER BY h.vid""")
     for item in versions:
         with db.tx() as c:
             v=one(c,'SELECT * FROM versions WHERE id=?',(item['vid'],))
             n=v['n']
-            if not local(c,n):
-                continue
             basis=db.version(c,n,item['base'])
             s=one(c,'SELECT * FROM seats WHERE n=?',(n,))
-            ref=dict(n=n,v=basis['v'],sha=basis['sha'],epoch=s['epoch'])
-            notes=select(c,"""SELECT x.at,x.until,x.lane,x.text,x.nonce,x.whole,x.author,v.v,v.sha
+            epoch=s['epoch']
+            stream=branches.stream(c,n)
+            if stream:
+                # A peer may join between registration and upload. The
+                # 'published' node rebuilt by parallel.start is local history,
+                # not proof of delivery. Keep the publisher's original grant,
+                # never the replayed roster's newer epoch.
+                seed=json.loads(stream['seed'])
+                pub=doc['parts'][n]
+                grant=pub.get('owner',{})
+                if (not seed.get('parallel') or pub.get('stream') or pub.get('accepted')
+                        or seed['owner']!=sync.cfg['device'] or grant.get('device')!=seed['owner']
+                        or grant.get('epoch')!=seed['epoch'] or pub['version']['v']!=basis['v']
+                        or pub['version']['film']['sha']!=basis['sha'] or not one(c,
+                        "SELECT 1 FROM nodes WHERE root=? AND vid=? AND kind='published'",
+                        (stream['root'],v['id']))):
+                    continue
+                epoch=seed['epoch']
+            elif not local(c,n):
+                continue
+            ref=dict(n=n,v=basis['v'],sha=basis['sha'],epoch=epoch)
+            notes=select(c,"""SELECT x.at,x.until,x.lane,x.text,x.nonce,x.whole,x.author,x.stamp,x.edited,x.refs,v.v,v.sha
                     FROM notes x JOIN versions v ON v.id=x.version WHERE x.job=?""",(item['task'],))
-        for row in notes:
+        for row in references.unpack(notes):
             row['author']=row['author'] or sync.cfg['name']
+        references.send(db,remote,notes,sync)
         index=doc['order'].index(n)+int(doc['generic'])
         info={key:v[key] for key in ('v','label','first','frames','source','raw_start','raw_frames','stamp','summary')}
+        # A profile rename during upload must not change who submitted
+        # the cut. For a pre-upgrade local render, record the actual sender.
+        info['by']=co.author(v.get('submitted_by') or sync.cfg['name'])
         meta=json.loads(item['plan'])
         info.update(slides=meta['slides'],spans=json.loads(v['spans'] or '[]'))
         for lane in ('film','raw'):
@@ -283,8 +315,9 @@ def local_cuts(sync,remote):
             sync.sent[key]=desc['sha']
             sync.persist()
         with db.tx(True) as c:
-            task(c,sync.cfg,'cut',dict(base=ref,version=co.verify_media(info),notes=notes,
-                                       plan=meta['plan']),ref='v-'+str(v['id']))
+            c.execute('UPDATE versions SET submitted_by=COALESCE(submitted_by,?) WHERE id=?',(info['by'],v['id']))
+            task(c,dict(sync.cfg,name=info['by']),'cut',
+                 dict(base=ref,version=co.verify_media(info),notes=notes,plan=meta['plan']),ref='v-'+str(v['id']))
 
 
 def queue_art(ctx,c,selected,token):
@@ -346,8 +379,9 @@ def checked_suggestions(db,c,n,msg,vid):
         else:
             c.execute("""INSERT INTO notes(n,version,lane,at,until,src,text,stamp,nonce,author,state,resolved,whole)
                    VALUES(?,?,?,?,?,?,?,?,?,?,'done',?,?)""",
-                      (n,v['id'],lane,at,end,db.source_for(v,lane,at,c),text,now(),nonce,co.author(row['author']),
+                      (n,v['id'],lane,at,end,db.source_for(v,lane,at,c),text,co.valid_int(row.get('stamp',0),10**16),nonce,co.author(row['author']),
                        vid,int(row.get('whole')==1)))
+            references.import_fields(c,row,nonce,v['id'])
 
 
 def record_cut(db,c,msg,vid,base):

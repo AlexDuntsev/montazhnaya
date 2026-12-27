@@ -18,9 +18,11 @@ def execute(j,prompt,cwd=ROOT,resume=True):
  cwd=Path(cwd).resolve(strict=True)
  n=j['n'];jobdir=DATA/'jobs'/str(j['id']);jobdir.mkdir(exist_ok=True,parents=True)
  if j.get('kind') in ('edit','resolve'):
-  import styleguide
+  import styleguide,references
   dbmod=sys.modules[__package__+'.reviewdb' if __package__ else 'reviewdb']
-  prompt+=styleguide.prepare(dbmod,j,jobdir if cwd==ROOT.resolve() else cwd)
+  assets=jobdir if cwd==ROOT.resolve() else cwd
+  prompt+=styleguide.prepare(dbmod,j,assets)
+  prompt+=references.prepare(dbmod,j,assets)
  key=j.get('provider','codex') if resume or j.get('kind')=='resolve' else 'codex'
  require(key in providers.NAMES,'Неизвестный провайдер монтажа.')
  name=providers.NAMES[key]
@@ -88,13 +90,20 @@ def combine_review(film,raw,output,work,left,right,raw_start=0):
  render(['-i',film,'-threads','2',*seek,'-i',raw,'-i',meta,'-filter_complex',';'.join(graph),'-map','[v]','-map','[a]'],output,work/'review.log',left+right,2)
 def run_edit(j):
  n=j['n']
- import ownership,portable
+ import ownership,portable,revisions
  with tx()as c:
-  ownership.guard(c,n)
+  operation=revisions.operation(c,j)
+  if j['kind']=='restore':
+   require(operation and operation['kind']=='restoreVersion' and get(c,n)['approved']==j['version'],
+           'Статус изменился. Открой историю заново.')
+  else:ownership.guard(c,n)
   shared=bool(ownership.identity(c))
   newest=c.execute('SELECT MAX(v) FROM versions WHERE n=?',(n,)).fetchone()[0]
   v=version(c,n,j['version']);notes=request_notes(c,j)
  work=DATA/'jobs'/str(j['id']);work.mkdir(exist_ok=True,parents=True)
+ if operation:
+  module=sys.modules[__package__+'.reviewdb' if __package__ else 'reviewdb']
+  return revisions.render(module,sys.modules[__name__],j,v,work,operation)
  atomic_json(work/'замечания.json',notes)
  if (BOARD or {}).get('peer') or (GENERIC and shared) or version_path(n,v['v'],'portable.json').is_file() or (
       GENERIC and any(x['whole'] for x in notes) and portable.simple(v,notes)):
@@ -261,16 +270,20 @@ class Dispatcher:
       c.execute("UPDATE jobs SET state='cancelled' WHERE id=?",(j['id'],))
       c.execute("UPDATE notes SET job=NULL,state='draft' WHERE job=? AND state='sent'",(j['id'],))
       log(c,j['n'],'info','Состав или ветки изменились. Правки сохранены.',p['latest'])
-      return True
-    if j['kind']=='edit'and j['version']!=p['latest']:
+      return slots.SKIPPED
+    if j['kind'] in ('edit','restore') and j['version']!=p['latest']:
+     if one(c,'SELECT 1 FROM revision_jobs WHERE job=?',(j['id'],)):
+      c.execute("UPDATE jobs SET state='cancelled' WHERE id=?",(j['id'],))
+      log(c,j['n'],'info','Монтаж изменился. Открой новую версию и повтори действие.',p['latest'])
+      return slots.SKIPPED
      j['version']=p['latest'];c.execute('UPDATE jobs SET version=? WHERE id=?',(j['version'],j['id']))
     c.execute("UPDATE jobs SET state='running',started=?,attempt=attempt+1,detail='Открываю монтажную сессию' WHERE id=?",(now(),j['id']))
-    log(c,j['n'],'work','Начата работа над фрагментом'if j['kind']=='edit'else 'Запускаю слияние версий' if j['kind']=='resolve' else 'Проверяю утверждённые файлы',j['version'])
+    log(c,j['n'],'work','Восстанавливаю версию' if j['kind']=='restore' else 'Начата работа над фрагментом'if j['kind']=='edit'else 'Запускаю слияние версий' if j['kind']=='resolve' else 'Проверяю утверждённые файлы',j['version'])
    self.running.add(j['id']);threading.Thread(target=self.process,args=(j,),name='cut-'+str(j['n']),daemon=True).start()
    return True
  def process(self,j):
   try:
-   if j['kind']=='edit':
+   if j['kind'] in ('edit','restore'):
     vid=run_edit(j)
     with tx(True)as c:
      finish_job(c,j['id'],True,'Новая версия готова к просмотру.')
