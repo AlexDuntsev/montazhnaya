@@ -4,7 +4,7 @@ import library,batches,plistlib,references,revisions,updateguard
 import http.server,urllib.parse,socket,secrets,logging,mimetypes,threading,signal,traceback
 WEB=Path(__file__).parent/'web'
 PLIST=WEB.parent.parent.parent/'Info.plist' if WEB.parent.parent.name=='Resources' else WEB.parent/'Info.plist'
-VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.10'
+VERSION=plistlib.loads(PLIST.read_bytes())['CFBundleShortVersionString'] if PLIST.is_file() else '0.1.11'
 PORT=int(os.environ.get('PITCH_PORT','48261'))
 HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
 TOKEN=secrets.token_urlsafe(27)
@@ -67,6 +67,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
      result=library.action(body) if path=='/api/library' else self.context().act(body)
    self.send_data(result)
   except Conflict as e:self.err(409,str(e))
+  except sqlite3.OperationalError:self.err(503,'Сохранить не удалось. Проверь подключение диска с проектом и повтори отправку.')
   except (TypeError,ValueError,KeyError,OverflowError,sqlite3.IntegrityError):self.err(400,'Не удалось распознать комментарий')
   except Exception:traceback.print_exc();self.err(500,'Ошибка сохранения. Повторите ещё раз.')
  def do_HEAD(self):return self.do_GET()
@@ -84,13 +85,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
    return self.send_data((WEB/'index.html').read_text().replace('__TOKEN__',TOKEN).replace('__APP_VERSION__',VERSION).encode(),'text/html; charset=utf-8')
   if path=='/api/library':
    if self.headers.get('X-Pitch-Request')!=TOKEN:return self.err(403,'Обновите страницу приложения')
-   return self.send_data(library.catalog())
+   try:return self.send_data(library.catalog())
+   except (sqlite3.OperationalError,OSError):return self.err(503,'Проверь подключение диска с проектом.')
   if path.startswith('/api/')or path.startswith('/media/'):
    try:ctx=self.context()
    except Conflict as e:return self.err(404,str(e))
   if path=='/api/state':
    if self.headers.get('X-Pitch-Request')!=TOKEN:return self.err(403,'Обновите страницу')
-   snap=ctx.snapshot()
+   try:snap=ctx.snapshot()
+   except (sqlite3.OperationalError,OSError):
+    if not ctx.db.DB.is_file():return self.err(503,'Диск с проектом недоступен. Подключи его, чтобы продолжить.')
+    return self.err(503,'Проект временно недоступен. Повторяю подключение.')
    if ACTIONS and ctx.jobs and any(p['jobs']and not p['busy']for p in snap['parts']):ctx.jobs.kick()
    raw=enc(snap).encode();tag='"'+hashlib.sha256(raw).hexdigest()[:20]+'"'
    if self.headers.get('If-None-Match')==tag:return self.send_data(b'',status=304,extra=[('ETag',tag)])

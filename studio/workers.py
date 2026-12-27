@@ -1,7 +1,7 @@
 """Run only explicit editing and release requests. Each fragment owns a distinct conversation for each provider."""
 if __package__:from .reviewdb import *
 else:from reviewdb import *
-import threading,traceback,signal,fcntl
+import threading,traceback,signal,fcntl,logging
 import slots,branches
 def env():
  e=dict(os.environ)
@@ -266,18 +266,42 @@ def merge_ready(c):
  if one(c,"SELECT id FROM notes WHERE state IN ('draft','sent')"):return False
  if any(r['busy']for r in rows):return False
  return True
+def job_key(j):
+ return j['id'],j['n'],j['version'],j['stamp'],j['attempt']
+
+def finish_interrupted(c,job,reason):
+ # register() commits the output and all resolved notes together. A lost
+ # connection in the following housekeeping must not submit those notes again.
+ done=bool(job['output'] and job['kind'] in ('edit','resolve','restore') and
+           one(c,'SELECT 1 FROM versions WHERE id=? AND n=?',(job['output'],job['n'])) and
+           not one(c,"SELECT 1 FROM notes WHERE job=? AND state='sent'",(job['id'],)))
+ finish_job(c,job['id'],done,'Монтаж сохранён перед прерыванием. Проверь готовую версию.' if done else reason)
+
 class Dispatcher:
  def __init__(self):
   self.running=set();self.lock=threading.Lock()
+  self.detached=set()
  def recover(self):
   with tx(True)as c:
    for j in select(c,"SELECT * FROM jobs WHERE state='running'"):
-    finish_job(c,j['id'],False,'Работа была прервана при закрытии. Проверь результат и повтори отправку.')
+    finish_interrupted(c,j,'Работа была прервана при закрытии. Проверь результат и повтори отправку.')
   self.kick()
+ def reconnect(self):
+  # Called while holding the dispatcher lock. Forget a failed worker only
+  # after its transaction has committed on the same project and attempt.
+  if not self.detached:return
+  with tx(True) as c:
+   for key in self.detached:
+    row=one(c,'SELECT * FROM jobs WHERE id=?',(key[0],))
+    if row and row['state']=='running' and job_key(row)==key:
+     finish_interrupted(c,row,'Потеряно соединение с проектом. Замечания сохранены. Повтори отправку.')
+  self.detached.clear()
  def kick(self):
   slots.start(self)
  def start_one(self):
   with self.lock:
+   if not DB.is_file():return
+   self.reconnect()
    with tx(True)as c:
     rows=select(c,"SELECT j.* FROM jobs j JOIN parts p ON p.n=j.n WHERE j.state='queued' AND NOT p.busy AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.n=j.n AND r.state='running') ORDER BY CASE WHEN j.kind='release' THEN 0 WHEN j.kind='edit' THEN 1 ELSE 2 END,j.id")
     if not rows:return
@@ -297,6 +321,7 @@ class Dispatcher:
      j['version']=p['latest'];c.execute('UPDATE jobs SET version=? WHERE id=?',(j['version'],j['id']))
     c.execute("UPDATE jobs SET state='running',started=?,attempt=attempt+1,detail='Открываю монтажную сессию' WHERE id=?",(now(),j['id']))
     log(c,j['n'],'work','Восстанавливаю версию' if j['kind']=='restore' else 'Начата работа над фрагментом'if j['kind']=='edit'else 'Запускаю слияние версий' if j['kind']=='resolve' else 'Проверяю утверждённые файлы',j['version'])
+   j['attempt']+=1
    self.running.add(j['id']);threading.Thread(target=self.process,args=(j,),name='cut-'+str(j['n']),daemon=True).start()
    return True
  def process(self,j):
@@ -329,16 +354,31 @@ class Dispatcher:
     assemble(j)
     with tx(True)as c:finish_job(c,j['id'],True,'Все части утверждены. Выпуск собран и проверен.')
   except Exception as e:
-   directory=DATA/'jobs'/str(j['id']);directory.mkdir(exist_ok=True,parents=True)
-   (directory/'error.log').write_text(traceback.format_exc())
+   # Diagnostic files are optional. Never recreate the project path if the
+   # disk disappeared, nor hold a shared slot while waiting for it to return.
+   with contextlib.suppress(OSError,UnicodeError):
+    directory=DATA/'jobs'/str(j['id']);directory.mkdir(exist_ok=True)
+    (directory/'error.log').write_text(traceback.format_exc())
    import reviewdb as common_db
-   with tx(True)as c:finish_job(c,j['id'],False,str(e)if isinstance(e,(Conflict,common_db.Conflict))else 'Не удалось завершить сборку. Материалы и замечания сохранены.')
-  finally:
-   import library
-   ctx=library.CASES.get((BOARD or {}).get('id',''))
-   if ctx and ctx.team:
+   reason=str(e) if isinstance(e,(Conflict,common_db.Conflict)) else 'Не удалось завершить сборку. Материалы и замечания сохранены.'
+   try:
     with tx(True) as c:
-     branches.project(ctx.db,c,j['n'])
-    ctx.team.wake.set()
-   with self.lock:self.running.discard(j['id'])
-   slots.finished(self)
+     row=one(c,'SELECT * FROM jobs WHERE id=?',(j['id'],))
+     if row and row['state']=='running' and job_key(row)==job_key(j):
+      finish_interrupted(c,row,reason)
+   except (sqlite3.Error,OSError):
+    with self.lock:
+     self.detached.add(job_key(j))
+  finally:
+   try:
+    import library
+    ctx=library.CASES.get((BOARD or {}).get('id',''))
+    if ctx and ctx.team:
+     try:
+      with tx(True) as c:branches.project(ctx.db,c,j['n'])
+     except (sqlite3.Error,OSError):
+      logging.warning('Сверка части %s продолжится при подключении проекта.',j['n'])
+     finally:ctx.team.wake.set()
+   finally:
+    with self.lock:self.running.discard(j['id'])
+    slots.finished(self)

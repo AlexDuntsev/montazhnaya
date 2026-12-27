@@ -44,6 +44,11 @@ async function refresh(force=false){
   let res=await fetch(route('/api/state'),{cache:'no-store',headers:{'X-Pitch-Request':token,...(!force&&stamp?{'If-None-Match':stamp}:{})}});
   if(res.status===304){if(offline){offline=false;toast('Связь восстановлена')}return}
   if(res.status===403){location.reload();return}
+  if(res.status===503){
+   const reason=await res.json();
+   if(index===query&&!offline){offline=true;toast(reason.error||'Проект временно недоступен',6000)}
+   return
+  }
   if(res.status===404){
    localStorage.removeItem('montage-project');
    if(projectKey){location.replace('/?library=1');return}

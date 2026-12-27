@@ -506,3 +506,22 @@ test('two v09 cuts have distinct actions, even when timestamps match',t=>{
  w.eval('distinguishVersions(data.parts)');
  assert.notEqual(other.versions[0].label,other.versions[1].label);
 });
+
+test('unplugged media warns once, retains the draft and reconnects even on a 304',async t=>{
+ const {w,get,dom}=editor(); t.after(()=>dom.window.close());
+ const calls=[],old=w.data;
+ const source=fs.readFileSync('studio/web/app.js','utf8');
+ const refresh=source.slice(source.indexOf('async function refresh('),source.indexOf('async function post('));
+ const statuses=[503,503,304,304];
+ Object.assign(w,{standaloneLibrary:false,stamp:'test',query:0,refreshing:false,offline:false,
+  token:'demo',route:route=>route,toast:msg=>calls.push(msg),
+  fetch:async()=>({status:statuses.shift(),json:async()=>({error:'Проверь диск'})})});
+ get('note').value='Не отправлять';
+ w.eval(refresh+'\nwindow.pollState=refresh;');
+ for(let i=0;i<4;i++){await w.pollState();assert.equal(w.refreshing,false)}
+ assert.deepEqual(calls,['Проверь диск','Связь восстановлена']);
+ assert.equal(w.offline,false);
+ assert.equal(get('note').value,'Не отправлять');
+ assert.equal(w.data,old);
+ assert.equal(w.stamp,'test');
+});

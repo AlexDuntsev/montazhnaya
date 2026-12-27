@@ -53,6 +53,15 @@ def http_check(ctx,other):
      assert im.status==200 and im.getheader('Content-Type')=='image/png' and png.startswith(b'\x89PNG')
    assert get('/motion/no-such-effect.png')[0].status==404
    q='?project='+ctx.key
+   # Exercise normal HTTP polling and return of the original project.
+   saved=ctx.db.DATA.with_name('offline-probe')
+   ctx.db.DATA.rename(saved)
+   try:
+    lost,payload=get('/api/state'+q)
+    assert lost.status==503 and 'Диск' in json.loads(payload)['error']
+    assert get('/api/library')[0].status==503
+    assert not ctx.db.DATA.exists()
+   finally:saved.rename(ctx.db.DATA)
    res,body=get('/api/state'+q);state=json.loads(body)
    assert res.status==200 and state['key']==ctx.key and state['final']['frames']==72
    assert get('/api/state'+q,**{'If-None-Match':res.headers['ETag']})[0].status==304
@@ -133,6 +142,63 @@ def legacy_intro_test(ctx):
    assert raw.read_bytes()==b'local edits'and current.read_bytes()==b'new author version'
    assert dbx.sha(raw.with_name('00 Интро — v02.mp4'))==dbx.sha(joined)
  print('OK — two chapters archived, external changes preserved',flush=True)
+def reconnect_test(ctx):
+ """Simulate a disappearing media folder without touching a mounted drive."""
+ from unittest.mock import patch
+ from types import SimpleNamespace
+ import slots,threading,sqlite3
+ x,d=ctx.db,ctx.jobs
+ with x.tx() as c:base=x.get(c,0)['latest']
+ x.act(dict(n=0,version=base,action='save',nonce=uuid.uuid4().hex,lane='film',at=5,text='Сохранить ответ'))
+ job=x.act(dict(n=0,version=base,action='submit'))['job']
+ x.act(dict(n=0,version=base,action='save',nonce=uuid.uuid4().hex,lane='film',at=4,text='Другой черновик'))
+ parked=x.DATA.with_name('offline')
+ wake=threading.Event()
+ started=threading.Event()
+ stopped=threading.Event()
+ original=slots.finished
+ def done(obj):
+  original(obj)
+  if obj is d:stopped.set()
+ def unplug(j):
+  assert j['id']==job and started.wait(10)
+  x.DATA.rename(parked)
+  raise OSError('test disconnect')
+ try:
+  with patch.object(ctx,'team',SimpleNamespace(wake=wake)),patch.object(ctx.worker,'run_edit',unplug),patch.object(slots,'finished',done):
+   d.kick()
+   started.set()
+   assert stopped.wait(10)
+   assert wake.is_set() and not d.running and d.detached and not slots._busy
+   assert not x.DATA.exists()
+   x.DATA.mkdir()
+   try:
+    with x.tx():raise AssertionError('Created a new database')
+   except sqlite3.OperationalError:pass
+   assert not x.DB.exists()
+   x.DATA.rmdir()
+ finally:
+  if parked.exists():parked.rename(x.DATA)
+ d.kick()
+ assert not d.detached and not d.running
+ with x.tx(True) as c:
+  assert x.get(c,0)['latest']==base and not x.get(c,0)['approved']
+  row=x.one(c,'SELECT * FROM jobs WHERE id=?',(job,))
+  assert row['state']=='failed' and row['attempt']==1
+  assert [tuple(a)for a in c.execute('SELECT state,job FROM notes ORDER BY id')]==[('draft',None),('draft',None)]
+  # A previous attempt cannot cancel a subsequent worker, and a committed
+  # result must not turn back into an unsent change on restart.
+  d.detached.add(ctx.worker.job_key(row))
+  c.execute("UPDATE jobs SET state='running',attempt=attempt+1,output=? WHERE id=?",(base,job))
+ d.kick()
+ with x.tx() as c:assert c.execute("SELECT state FROM jobs WHERE id=?",(job,)).fetchone()[0]=='running'
+ d.recover()
+ with x.tx() as c:
+  assert c.execute("SELECT state FROM jobs WHERE id=?",(job,)).fetchone()[0]=='done'
+  assert not x.get(c,0)['approved']
+ print('OK — reconnect releases the slot, preserves drafts and committed results, and ignores stale attempts',flush=True)
+
+
 def run():
  d=media()
  entries=library.inspect([str(d)])
@@ -227,6 +293,7 @@ def run():
  test_publisher_changes(create(),CASE/"Старая публикация",await_jobs)
  test_direct(create(),CASE/"Сразу",await_jobs,False)
  test_direct(create(),CASE/"Старый проект",await_jobs,True)
+ reconnect_test(create())
  from test_intent import test_intent
  test_intent(create(),CASE/"Разбор комментариев")
  from test_continuity import test_continuity

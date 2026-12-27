@@ -60,8 +60,10 @@ def title(n):return BOARD['parts'][n]['title'] if GENERIC else short(n).split(' 
 class Conflict(Exception):pass
 def require(flag,message):
  if not flag:raise Conflict(message)
-def db():
- c=sqlite3.connect(DB,timeout=12,isolation_level=None)
+def db(*,create=False):
+ # Only initialization can create a store. Losing an external drive between
+ # requests must never leave a new, empty database at the old mount point.
+ c=sqlite3.connect(DB.as_uri()+('?mode=rwc' if create else '?mode=rw'),uri=True,timeout=12,isolation_level=None)
  c.row_factory=sqlite3.Row
  c.execute('PRAGMA foreign_keys=ON')
  c.execute('PRAGMA busy_timeout=12000')
@@ -77,7 +79,7 @@ def tx(write=False):
  finally:c.close()
 def init():
  if not GENERIC and not HAS_PITCH:return
- with contextlib.closing(db())as c:
+ with contextlib.closing(db(create=True))as c:
   c.execute('PRAGMA journal_mode=WAL')
   c.executescript("""
   CREATE TABLE IF NOT EXISTS parts(
